@@ -10,6 +10,11 @@ Cloudflare Tunnel, with the dashboard and Cockpit reachable over the tailnet onl
 
 ![Stack dashboard on the phone](panel/hud-live.png)
 
+![OLED status card on the phone](panel/oled-status-card.png)
+
+`op7p-statusd` draws the card. The image above is the frame it writes to the panel, taken from the daemon's own
+screenshot path on the live phone, with the addresses replaced by placeholders.
+
 ## Measured numbers
 
 Every number was measured on the one phone that runs this build. Nothing here is an estimate.

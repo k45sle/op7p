@@ -103,11 +103,11 @@ lands in U-Boot (the M7 layout).
 4. After 2 min: /boot/failures = bd 01 00 01. `systemctl reboot` -> back over USB, count 1 then 0 again.
 5. Panic path (7a): `sysctl kernel.sysrq=1`; `echo s >/proc/sysrq-trigger; echo u >/proc/sysrq-trigger;
    echo c >/proc/sysrq-trigger` (kernel.panic=10 from PANIC_TIMEOUT). Note: s + u remounts system_a read-only
-   so U-Boot sees a clean ext4 journal — this hides the dirty-journal ext4 bug a real power loss hits when
+   so U-Boot sees a clean ext4 journal, which hides the dirty-journal ext4 bug a real power loss hits when
    U-Boot writes /boot/failures (tracked for M7 unjournaled /boot). Pass: back over USB within ~90 s;
    /sys/fs/pstore or /var/lib/systemd/pstore holds the panic log (record either way).
 6. Watchdog path (7b): `sysctl kernel.panic=0 kernel.sysrq=1`; sysrq s, u, c as above (s + u remounts
-   system_a read-only so U-Boot sees a clean ext4 journal — this hides the dirty-journal ext4 bug a real
+   system_a read-only so U-Boot sees a clean ext4 journal, which hides the dirty-journal ext4 bug a real
    power loss hits when U-Boot writes /boot/failures; tracked for M7 unjournaled /boot). Nothing pets the
    hardware watchdog (systemd armed it for 30 s) -> bite -> back within ~2 min = pass.
    If 5 or 6 shows a black screen and `ioreg -p IOUSB` lists 05c6:900e: the cookie fix failed. Owner holds
