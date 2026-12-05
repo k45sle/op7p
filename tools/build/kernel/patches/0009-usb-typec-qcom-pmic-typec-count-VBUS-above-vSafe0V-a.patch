@@ -1,0 +1,56 @@
+From 9b4d410eee2b960b64482e485900a006738b70d7 Mon Sep 17 00:00:00 2001
+From: op7p <op7p@localhost>
+Date: Sat, 5 Dec 2026 00:14:02 +0000
+Subject: [PATCH 09/14] usb: typec: qcom-pmic-typec: count VBUS above vSafe0V
+ as present
+
+op7p: applied from 0021-usb-typec-qcom-pmic-typec-count-vbus-above-vsafe0v-as-present.patch
+---
+ .../typec/tcpm/qcom/qcom_pmic_typec_port.c    | 24 +++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index 4fc83dcfa..863d4ee07 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -279,15 +279,35 @@ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_p
+ 	unsigned int misc;
+ 	int ret;
+ 
++	unsigned int sm = 0;
++	bool vbus;
++
+ 	ret = regmap_read(pmic_typec_port->regmap,
+ 			  pmic_typec_port->base + TYPEC_MISC_STATUS_REG,
+ 			  &misc);
+ 	if (ret)
+ 		misc = 0;
+ 
+-	dev_dbg(dev, "get_vbus: 0x%08x detect %d\n", misc, !!(misc & TYPEC_VBUS_DETECT));
++	vbus = !!(misc & TYPEC_VBUS_DETECT);
++
++	/*
++	 * TYPEC_VBUS_DETECT only reports VBUS at vSafe5V. When a USB-PD source
++	 * steps the supply to 9 V or 12 V it clears, TCPM takes that as a
++	 * detach and the contract is torn down during the voltage transition,
++	 * forever. The state machine status also tells whether VBUS sits at
++	 * vSafe0V; anything above that is a present supply.
++	 */
++	if (!vbus) {
++		ret = regmap_read(pmic_typec_port->regmap,
++				  pmic_typec_port->base + TYPEC_SM_STATUS_REG,
++				  &sm);
++		if (!ret && !(sm & TYPEC_SM_VBUS_VSAFE0V))
++			vbus = true;
++	}
++
++	dev_dbg(dev, "get_vbus: misc 0x%08x sm 0x%08x detect %d\n", misc, sm, vbus);
+ 
+-	return !!(misc & TYPEC_VBUS_DETECT);
++	return vbus;
+ }
+ 
+ static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *pmic_typec_port, bool on)
+-- 
+2.47.3
+

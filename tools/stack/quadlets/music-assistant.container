@@ -1,0 +1,33 @@
+[Unit]
+Description=Music Assistant server (Sonos / YouTube Music)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+# TODO(M7 prod): pin digest (Image=...@sha256:<digest>) while keeping AutoUpdate=registry.
+Image=ghcr.io/music-assistant/server:latest
+ContainerName=music-assistant
+AutoUpdate=registry
+Notify=healthy
+Network=host
+Environment=TZ=America/Chicago
+Volume=/var/lib/op7p/music-assistant:/data:rw
+Tmpfs=/tmp:size=128m,mode=1777
+HealthCmd=["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/', timeout=3)"]
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+MemoryMax=1536M
+MemoryHigh=1G
+CPUWeight=150
+OOMScoreAdjust=-100
+
+[Install]
+WantedBy=multi-user.target

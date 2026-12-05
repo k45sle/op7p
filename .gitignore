@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+*.pyc
+# secrets never enter git: env files, tokens, keys stay on the phone
+*.env
+env.*
+!*.env.example
+*token*
+*.key

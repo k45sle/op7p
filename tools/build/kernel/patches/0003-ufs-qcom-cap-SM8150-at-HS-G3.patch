@@ -1,0 +1,36 @@
+From 490d77832f54102107d19f97b2aaa33b8454c1d0 Mon Sep 17 00:00:00 2001
+From: op7p <op7p@localhost>
+Date: Sat, 5 Dec 2026 00:14:02 +0000
+Subject: [PATCH 03/14] ufs: qcom: cap SM8150 at HS-G3
+
+op7p: applied from 0010-ufs-qcom-cap-sm8150-at-hs-g3.patch
+---
+ drivers/ufs/host/ufs-qcom.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index 9574fdc2b..e7468d429 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -1105,6 +1105,18 @@ static void ufs_qcom_set_host_params(struct ufs_hba *hba)
+ 
+ 	/* This driver only supports symmetic gear setting i.e., hs_tx_gear == hs_rx_gear */
+ 	host_params->hs_tx_gear = host_params->hs_rx_gear = ufs_qcom_get_hs_gear(hba);
++
++	/*
++	 * SM8150: the link takes repeated DL TCx-replay / PA errors at HS-G4,
++	 * and the resulting error recovery completes in-flight writes with
++	 * OCS_INVALID, losing data. Cap the negotiated gear at HS-G3.
++	 */
++	if (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc") &&
++	    host_params->hs_tx_gear > UFS_HS_G3) {
++		dev_info(hba->dev, "limiting HS gear to G3 (was G%u)\n",
++			 host_params->hs_tx_gear);
++		host_params->hs_tx_gear = host_params->hs_rx_gear = UFS_HS_G3;
++	}
+ }
+ 
+ static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
+-- 
+2.47.3
+

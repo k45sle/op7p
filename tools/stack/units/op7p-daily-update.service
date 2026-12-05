@@ -1,0 +1,8 @@
+[Unit]
+Description=op7p daily auto-update (btrfs snapshot, containers, security/tunnel packages, health check)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/op7p/panel/runner.sh daily-update "Daily auto-update" /usr/local/bin/op7p daily-update

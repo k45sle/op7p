@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# b: the op7p build box on m1 (Docker, arm64 Debian 13).
+#   tools/build/b image        build the builder image
+#   tools/build/b fetch        fetch pinned sources into the volume (fails on any mismatch)
+#   tools/build/b run CMD...   run a command in the builder; tools/build/b sh < script.sh
+#   tools/build/b runp CMD...  same, privileged (mounts: rootfs debootstrap + chroot)
+# Mounts: volume op7p-src at /src (sources, build trees: fast ext4 inside the VM),
+# ~/op7p-build/out at /out (artifacts, outside git), the repo read-only at /repo.
+set -euo pipefail
+IMG=op7p-builder:1
+HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+OUT=${OP7P_OUT:-$HOME/op7p-build/out}
+run() { mkdir -p "$OUT"; docker run --rm -i -v op7p-src:/src -v "$OUT":/out -v "$REPO":/repo:ro "$IMG" "$@"; }
+runp() { mkdir -p "$OUT"; docker run --rm -i --privileged -v op7p-src:/src -v "$OUT":/out -v "$REPO":/repo:ro "$IMG" "$@"; }
+case "${1:-}" in
+  image) docker build -q -t "$IMG" "$HERE" ;;
+  fetch) run bash /repo/tools/build/fetch-sources.sh ;;
+  run)   shift; run "$@" ;;
+  runp)  shift; runp "$@" ;;
+  sh)    run bash -s ;;
+  *)     sed -n '2,9p' "$0"; exit 2 ;;
+esac

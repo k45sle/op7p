@@ -1,0 +1,7 @@
+[Unit]
+Description=op7p nightly restic backup
+After=postgresql@18-main.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/op7p backup

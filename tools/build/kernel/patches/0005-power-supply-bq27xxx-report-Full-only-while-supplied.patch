@@ -1,0 +1,32 @@
+From a6ea8fdd7d394d3819ddd6902817cb8a2845bf88 Mon Sep 17 00:00:00 2001
+From: op7p <op7p@localhost>
+Date: Sat, 5 Dec 2026 00:14:02 +0000
+Subject: [PATCH 05/14] power: supply: bq27xxx: report Full only while supplied
+
+op7p: applied from 0012-power-supply-bq27xxx-report-full-only-while-supplied.patch
+---
+ drivers/power/supply/bq27xxx_battery.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
+index ad2d9ecf3..6321d9b2a 100644
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -1899,7 +1899,13 @@ static int bq27xxx_battery_current_and_status(
+ 		val_curr->intval = curr;
+ 
+ 	if (val_status) {
+-		if (bq27xxx_battery_is_full(di, flags))
++		/*
++		 * The full-charge flag stays set until the state of charge drops
++		 * below the gauge's clear threshold, also while running from the
++		 * battery. Only report Full while a described supplier is online.
++		 */
++		if (bq27xxx_battery_is_full(di, flags) &&
++		    (!di->bat || power_supply_am_i_supplied(di->bat) != 0))
+ 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
+ 		else if (curr > 0)
+ 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
+-- 
+2.47.3
+

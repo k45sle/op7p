@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0A1D16">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
+<title>Stack</title>
+<style>
+@font-face{font-family:Chakra;src:url(/chakra-regular.ttf);font-weight:400}
+@font-face{font-family:Chakra;src:url(/chakra-medium.ttf);font-weight:500}
+@font-face{font-family:Chakra;src:url(/chakra-semibold.ttf);font-weight:600}
+:root{--bg2:#0A1D16;--bg1:#071610;--bg0:#040E0A;--surface:rgba(11,27,20,.84);--surfaceHigh:rgba(18,48,36,.92);
+--line:#1E4A3C;--primary:#7FD8BC;--accent:#E09A4B;--text:#F2E6D3;--dim:#8FA89A;--danger:#D4775A}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+html{background:var(--bg0)}
+body{font-family:Chakra,system-ui,sans-serif;color:var(--text);font-size:15px;line-height:20px;min-height:100vh;
+background:radial-gradient(ellipse 90% 40% at 50% 18%,#0D2A20 0,transparent 70%),linear-gradient(var(--bg2),var(--bg1) 50%,var(--bg0));
+padding:calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));-webkit-tap-highlight-color:transparent}
+main{max-width:480px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.label{font-size:11px;font-weight:500;letter-spacing:1.3px;text-transform:uppercase;line-height:16px}
+.caption{font-size:12px;line-height:16px;color:var(--dim)}
+header{display:flex;align-items:center;gap:8px;height:28px}
+header h1{font-size:22px;font-weight:500;line-height:28px;letter-spacing:1px}
+header .rule{flex:1;height:1px;background:var(--line);margin-left:8px}
+header .clock{color:var(--dim)}
+.hud{position:relative;isolation:isolate}
+.hud>svg.o{position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none;overflow:visible}
+.panel{padding:0 12px 12px}
+.ptitle{display:flex;align-items:center;height:28px;color:var(--primary)}
+.ptitle .rule{flex:1;height:1px;background:var(--line);margin-left:8px}
+.ptitle .rt{margin-left:8px;color:var(--dim)}
+.row{display:flex;align-items:center;gap:12px;min-height:48px;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.dot{width:8px;height:8px;flex:none;transform:rotate(45deg);background:var(--danger)}
+.dot.up{background:var(--primary)}
+.svc{flex:1;min-width:0}
+.svc .n{display:block}
+.svc .caption{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.state{width:44px;text-align:right;color:var(--danger)}
+.state.up{color:var(--primary)}
+button.mini{flex:none;width:48px;height:48px;background:none;border:0;display:grid;place-items:center;color:var(--primary);cursor:pointer}
+button.mini span{position:relative;width:40px;height:40px;display:grid;place-items:center}
+button.mini svg.g{width:16px;height:16px}
+.btn{width:100%;min-height:48px;padding:0 16px;display:flex;align-items:center;gap:8px;background:none;border:0;
+color:var(--primary);font:inherit;cursor:pointer;text-align:left}
+.btn .g{width:14px;height:14px;flex:none}
+.btn .sub{margin-left:auto;color:var(--dim);font-size:12px;text-transform:none;letter-spacing:0;font-weight:400}
+.btn.warn{color:var(--accent)}
+.btns{display:flex;flex-direction:column;gap:8px;padding-top:4px}
+button:disabled{opacity:.4;cursor:default}
+button:active:not(:disabled){color:var(--accent)}
+.last{display:flex;flex-direction:column;gap:4px;padding:4px 0 12px}
+.last .v{display:flex;gap:8px;align-items:baseline}
+.ok{color:var(--primary)}.failed{color:var(--danger)}.running{color:var(--accent)}
+pre{font:12px/16px ui-monospace,Menlo,monospace;color:var(--dim);background:rgba(4,14,10,.6);border:1px solid var(--line);
+padding:8px;height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.toast{min-height:16px;color:var(--danger)}
+dialog{margin:auto;width:calc(100% - 32px);max-width:400px;background:none;border:0;color:var(--text)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog .panel{padding:0 12px 12px}
+dialog p{padding:8px 0 16px}
+dialog .two{display:flex;gap:12px}
+dialog .two>*{flex:1}
+
+/* ---- System (hologram HUD) ---- */
+.sys{position:relative;overflow:hidden;min-width:0}
+.scan{position:absolute;inset:0;pointer-events:none;z-index:0;
+background:repeating-linear-gradient(180deg,transparent 0 2px,rgba(127,216,188,.035) 2px 3px)}
+.sys>*:not(.scan):not(svg.o){position:relative;z-index:1}
+.glow{text-shadow:0 0 8px rgba(127,216,188,.55)}
+.gauges{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;padding:8px 0 4px}
+.gauge{position:relative;aspect-ratio:1;max-width:180px;width:100%;margin:0 auto}
+.gauge svg{width:100%;height:100%;overflow:visible}
+.gauge .val{transition:stroke-dashoffset .8s ease,stroke .4s;filter:drop-shadow(0 0 3px currentColor)}
+.spin{transform-origin:60px 60px;animation:spin 48s linear infinite}
+.spin.rev{animation-duration:30s;animation-direction:reverse}
+@keyframes spin{to{transform:rotate(360deg)}}
+.gauge .mid{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+.gauge .num{font-size:30px;line-height:32px;font-weight:500;font-variant-numeric:tabular-nums}
+.gauge .num small{font-size:14px;margin-left:1px;color:var(--dim)}
+.gauge .label{color:var(--primary);margin-top:2px}
+.gauge .caption{margin-top:2px;font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.cores{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;padding:6px 0 12px}
+.core{display:flex;flex-direction:column;align-items:center;gap:4px}
+.core .bar{position:relative;width:100%;height:44px;border:1px solid var(--line);background:rgba(4,14,10,.5);
+background-image:repeating-linear-gradient(0deg,transparent 0 3px,rgba(4,14,10,.9) 3px 4px)}
+.core .bar i{position:absolute;left:1px;right:1px;bottom:1px;background:var(--primary);opacity:.85;
+box-shadow:0 0 8px rgba(127,216,188,.6);transition:height .8s ease,background .4s;
+-webkit-mask:repeating-linear-gradient(0deg,#000 0 3px,transparent 3px 4px);mask:repeating-linear-gradient(0deg,#000 0 3px,transparent 3px 4px)}
+.core .caption{font-size:10px;line-height:12px;font-variant-numeric:tabular-nums}
+.tiles{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 16px;padding:12px 0;border-top:1px solid var(--line)}
+.tile .top{display:flex;justify-content:space-between;align-items:baseline}
+.tile .label{color:var(--dim)}
+.tile .v{font-size:17px;font-weight:500;font-variant-numeric:tabular-nums}
+.tile .caption{display:block;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seg{display:grid;grid-template-columns:repeat(20,1fr);gap:2px;margin-top:6px;height:6px}
+.seg b{background:var(--line)}
+.seg b.on{background:var(--primary);box-shadow:0 0 4px rgba(127,216,188,.7)}
+.seg.warn b.on{background:var(--accent);box-shadow:0 0 4px rgba(224,154,75,.7)}
+.seg.hot b.on{background:var(--danger);box-shadow:0 0 4px rgba(212,119,90,.7)}
+.net{padding:12px 0;border-top:1px solid var(--line)}
+.net .top{display:flex;align-items:baseline;gap:12px}
+.net .top .label{color:var(--dim);margin-right:auto}
+.net .r{font-variant-numeric:tabular-nums}
+.net svg{display:block;width:100%;height:64px;margin-top:8px}
+.load{padding-top:12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.load .ln{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:12px;align-items:baseline}
+.load .ln .caption{font-variant-numeric:tabular-nums;text-align:right;min-width:52px}
+.load .lb{grid-column:1/-1;height:3px;background:var(--line);margin-top:-4px}
+.load .lb i{display:block;height:100%;background:var(--primary);box-shadow:0 0 6px rgba(127,216,188,.6);transition:width .8s ease}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+</style></head><body>
+<main>
+  <header><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 1l6 3.5v7L8 15l-6-3.5v-7z" fill="none" stroke="#7FD8BC" stroke-width="1.5"/></svg>
+    <h1>STACK</h1><div class="rule"></div><span class="label clock" id="sum">…</span></header>
+  <button class="hud btn label" data-cut="6" id="inst" hidden>
+    <svg class="g" viewBox="0 0 16 16"><path d="M8 2v9M4 7l4 4 4-4M3 14h10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Install app<span class="sub">adds Stack to your home screen</span></button>
+
+  <section class="hud panel sys" data-cut="12" id="sysPanel">
+    <div class="scan"></div>
+    <div class="ptitle label">System<div class="rule"></div><span class="rt" id="upt">…</span></div>
+    <div class="gauges">
+      <div class="gauge" id="gCpu"></div>
+      <div class="gauge" id="gMem"></div>
+    </div>
+    <div class="caption label" style="padding-top:4px">Cores · GHz</div>
+    <div class="cores" id="cores"></div>
+    <div class="tiles">
+      <div class="tile"><div class="top"><span class="label">Temp</span><span class="v glow" id="tTemp">–</span></div><div class="seg" id="sTemp"></div><span class="caption" id="cTemp">CPU, hottest core</span></div>
+      <div class="tile"><div class="top"><span class="label">Battery</span><span class="v glow" id="tBat">–</span></div><div class="seg" id="sBat"></div><span class="caption" id="cBat"></span></div>
+      <div class="tile"><div class="top"><span class="label">Swap</span><span class="v glow" id="tSwap">–</span></div><div class="seg" id="sSwap"></div><span class="caption" id="cSwap"></span></div>
+      <div class="tile"><div class="top"><span class="label">Storage</span><span class="v glow" id="tDisk">–</span></div><div class="seg" id="sDisk"></div><span class="caption" id="cDisk"></span></div>
+    </div>
+    <div class="net">
+      <div class="top"><span class="label">Network</span><span class="r caption">↓ <span class="glow" id="nRx" style="color:var(--primary)">–</span></span><span class="r caption">↑ <span id="nTx" style="color:var(--accent)">–</span></span></div>
+      <svg id="spark" viewBox="0 0 300 64" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="load" id="load"></div>
+  </section>
+
+  <section class="hud panel" data-cut="12" id="svcPanel">
+    <div class="ptitle label">Services<div class="rule"></div></div>
+    <div id="svcs"></div>
+  </section>
+
+  <section class="hud panel" data-cut="12">
+    <div class="ptitle label">Actions<div class="rule"></div></div>
+    <div class="btns">
+      <button class="hud btn label warn" data-cut="6" data-act="restart-all" data-confirm="Restart everything? Postgres, Redis, AIOStreams, AIOMetadata, CrossWatch, nginx and the tunnel go down for about a minute.">
+        <svg class="g" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Restart everything</button>
+      <button class="hud btn label warn" data-cut="6" data-act="update-stack" data-confirm="Update the stack? Pulls and rebuilds AIOStreams, AIOMetadata and CrossWatch, upgrades packages, then restarts the apps. Takes several minutes.">
+        <svg class="g" viewBox="0 0 16 16"><path d="M8 2v9M4 7l4 4 4-4M3 14h10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Update stack</button>
+      <button class="hud btn label" data-cut="6" data-act="update-cloudflared" data-confirm="Update cloudflared from its apt repo and restart the tunnel? Public sites drop for a few seconds.">
+        <svg class="g" viewBox="0 0 16 16"><path d="M8 2v9M4 7l4 4 4-4M3 14h10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Update cloudflared</button>
+      <button class="hud btn label" data-cut="6" data-act="restart-tunnel">
+        <svg class="g" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Restart tunnel</button>
+    </div>
+  </section>
+
+  <section class="hud panel" data-cut="12">
+    <div class="ptitle label">Update log<div class="rule"></div></div>
+    <div class="last"><div class="v"><span id="uname">No updates logged yet</span><span class="label" id="ures"></span></div>
+      <span class="caption" id="utime"></span></div>
+    <div id="uhist" class="caption" style="margin-top:8px;display:flex;flex-direction:column;gap:4px"></div>
+  </section>
+
+  <section class="hud panel" data-cut="12">
+    <div class="ptitle label">Last action<div class="rule"></div></div>
+    <div class="last"><div class="v"><span id="lname">None yet</span><span class="label" id="lres"></span></div>
+      <span class="caption" id="ltime"></span></div>
+    <pre id="log"></pre>
+    <div class="toast caption" id="toast"></div>
+  </section>
+</main>
+
+<dialog id="dlg"><div class="hud panel" data-cut="12" data-fill="surfaceHigh">
+  <div class="ptitle label" style="color:var(--accent)">Confirm<div class="rule"></div></div>
+  <p id="dtext"></p>
+  <div class="two"><button class="hud btn label" data-cut="6" id="dno">Cancel</button>
+  <button class="hud btn label warn" data-cut="6" id="dyes">Run</button></div></div></dialog>
+
+<script>
+const TOKEN="__TOKEN__";
+const C={primary:"#7FD8BC",accent:"#E09A4B",surface:"rgba(11,27,20,.84)",surfaceHigh:"rgba(18,48,36,.92)"};
+// Outline with top-left/bottom-right 45deg cuts, hairline inset 0.5, corner accents (2px, inset 1) on the cut corners.
+function draw(el){
+  const w=el.offsetWidth,h=el.offsetHeight;if(!w||!h)return;
+  const c=+el.dataset.cut,acc=c<=6?4:10,isBtn=el.tagName==="BUTTON";
+  const o=(i)=>`M${c+i*0.414},${i}H${w-i}V${h-c-i*0.414}L${w-c-i*0.414},${h-i}H${i}V${c+i*0.414}Z`;
+  const a1=(i)=>`M${i},${c+acc}V${c+i*0.414}L${c+i*0.414},${i}H${c+acc}`;
+  const a2=(i)=>`M${w-i},${h-c-acc}V${h-c-i*0.414}L${w-c-i*0.414},${h-i}H${w-c-acc}`;
+  const col=el.classList.contains("warn")?C.accent:C.primary;
+  const fill=el.dataset.fill?C[el.dataset.fill]:(isBtn?"none":C.surface);
+  const ol=isBtn?0.6:0.4;
+  let s=el.querySelector(":scope>svg.o");
+  if(!s){s=document.createElementNS("http://www.w3.org/2000/svg","svg");s.setAttribute("class","o");el.prepend(s)}
+  s.setAttribute("viewBox",`0 0 ${w} ${h}`);
+  s.innerHTML=`<path d="${o(0)}" fill="${fill}"/><path d="${o(.5)}" fill="none" stroke="${col}" stroke-opacity="${ol}" stroke-width="1" stroke-linejoin="miter"/>`+
+    `<path d="${a1(1)}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="miter"/><path d="${a2(1)}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="miter"/>`;
+}
+const ro=new ResizeObserver(es=>es.forEach(e=>draw(e.target)));
+function hudAll(){document.querySelectorAll(".hud").forEach(e=>{if(!e._h){e._h=1;ro.observe(e)}draw(e)})}
+
+const $=id=>document.getElementById(id);
+let busy=false,lastLog="";
+function fmt(t){if(!t)return"";const d=new Date(t);return d.toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"})}
+function svcRow(s){return `<div class="row"><i class="dot ${s.up?"up":""}"></i><div class="svc"><span class="n">${s.name}</span>
+<span class="caption">${s.detail.replace(/[<&]/g,"")}</span></div><span class="label state ${s.up?"up":""}">${s.up?"Up":"Down"}</span>
+<button class="mini" data-act="restart-${s.id}" aria-label="Restart ${s.name}"><span class="hud" data-cut="6"><svg class="g" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></span></button></div>`}
+async function poll(){
+  try{
+    const r=await fetch("/api/status",{cache:"no-store"});const j=await r.json();
+    const key=JSON.stringify(j.services);
+    if($("svcs")._k!==key){$("svcs").innerHTML=j.services.map(svcRow).join("");$("svcs")._k=key;hudAll();bind()}
+    const up=j.services.filter(s=>s.up).length;
+    $("sum").textContent=`${up}/${j.services.length} up`;$("sum").style.color=up===j.services.length?C.primary:C.accent;
+    busy=j.busy;document.querySelectorAll("[data-act]").forEach(b=>b.disabled=busy);
+    
+    const u=j.last_update;
+    if(u){$("uname").textContent=u.label;$("ures").textContent=u.status==="running"?"Running":u.status==="ok"?"OK":"Failed (exit "+u.code+")";
+      $("ures").className="label "+u.status;$("utime").textContent=fmt(u.ended||u.started)}
+    const uh=j.update_history||[];
+    $("uhist").innerHTML=uh.slice(0,5).map(x=>`<div style="display:flex;justify-content:space-between;gap:8px"><span>${fmt(x.ended)} · ${x.label.replace(/[<&]/g,"")}</span><span class="label ${x.status}">${x.status==="ok"?"OK":"Exit "+x.code}</span></div>`).join("");
+    const l=j.last;
+    if(l){$("lname").textContent=l.label;$("lres").textContent=l.status==="running"?"Running":l.status==="ok"?"OK":"Failed (exit "+l.code+")";
+      $("lres").className="label "+l.status;$("ltime").textContent=fmt(l.started)+(l.ended?"  to  "+fmt(l.ended):"")}
+    const t=await (await fetch("/api/log",{cache:"no-store"})).text();
+    if(t!==lastLog){const p=$("log"),stick=p.scrollTop+p.clientHeight>=p.scrollHeight-24;p.textContent=t;lastLog=t;if(stick)p.scrollTop=p.scrollHeight}
+    $("toast").textContent="";
+  }catch(e){$("toast").textContent="Panel not reachable, retrying"}
+}
+function ask(text){return new Promise(res=>{$("dtext").textContent=text;const d=$("dlg");d.showModal();hudAll();
+  $("dyes").onclick=()=>{d.close();res(true)};$("dno").onclick=()=>{d.close();res(false)}})}
+async function run(b){
+  if(busy)return;
+  if(b.dataset.confirm&&!(await ask(b.dataset.confirm)))return;
+  const r=await fetch("/api/action/"+b.dataset.act,{method:"POST",headers:{"X-Token":TOKEN}});
+  if(r.status!==202){const j=await r.json().catch(()=>({}));$("toast").textContent=j.error||("Error "+r.status)}
+  poll();
+}
+function bind(){document.querySelectorAll("[data-act]").forEach(b=>{if(!b._b){b._b=1;b.onclick=()=>run(b)}})}
+// ---- System (hologram HUD) ----
+const SVCN={db:"Postgres + Redis",aiostreams:"AIOStreams",meta:"AIOMetadata",cw:"CrossWatch",nginx:"nginx",tunnel:"Tunnel",ma:"Music Assistant",panel:"This panel"};
+const HIST=60,hRx=[],hTx=[];
+function gb(b){return (b/1073741824).toFixed(1)}
+function rate(b){return b>=1048576?(b/1048576).toFixed(1)+" MB/s":b>=1024?Math.round(b/1024)+" KB/s":Math.round(b)+" B/s"}
+function lvl(p,w,h){return p>=h?"hot":p>=w?"warn":""}
+function lvlCol(p,w,h){return p>=h?"#D4775A":p>=w?C.accent:C.primary}
+function gaugeSvg(id,name){
+  // r44 value arc on a track; tick ring r52 and dashed rings r58/r36 turn slowly.
+  $(id).innerHTML=`<svg viewBox="0 0 120 120" aria-hidden="true">
+  <circle class="spin" cx="60" cy="60" r="58" fill="none" stroke="${C.primary}" stroke-opacity=".35" stroke-width="1" stroke-dasharray="2 6"/>
+  <circle cx="60" cy="60" r="52" fill="none" stroke="${C.primary}" stroke-opacity=".28" stroke-width="3" stroke-dasharray=".8 2.6"/>
+  <circle cx="60" cy="60" r="44" fill="rgba(127,216,188,.04)" stroke="#1E4A3C" stroke-width="6"/>
+  <circle class="val" cx="60" cy="60" r="44" fill="none" stroke="${C.primary}" color="${C.primary}" stroke-width="6" pathLength="100"
+    stroke-dasharray="100" stroke-dashoffset="100" transform="rotate(-90 60 60)"/>
+  <circle class="spin rev" cx="60" cy="60" r="36" fill="none" stroke="${C.primary}" stroke-opacity=".22" stroke-width="1" stroke-dasharray="10 5 2 5"/>
+  <path d="M60 2v6M60 112v6M2 60h6M112 60h6" stroke="${C.primary}" stroke-opacity=".6" stroke-width="1"/>
+  </svg><div class="mid"><span class="num glow">–<small>%</small></span><span class="label">${name}</span><span class="caption">&nbsp;</span></div>`;
+}
+function setGauge(id,p,cap){
+  const g=$(id),v=g.querySelector(".val"),c=lvlCol(p,75,90);
+  v.setAttribute("stroke-dashoffset",(100-Math.min(100,Math.max(0,p))).toFixed(1));v.setAttribute("stroke",c);v.setAttribute("color",c);
+  g.querySelector(".num").innerHTML=`${Math.round(p)}<small>%</small>`;g.querySelector(".caption").textContent=cap;
+}
+function setSeg(id,p,w,h){
+  const e=$(id);if(!e.children.length)e.innerHTML="<b></b>".repeat(20);
+  const n=Math.round(Math.min(100,Math.max(0,p))/5);[...e.children].forEach((b,i)=>b.className=i<n?"on":"");
+  e.className="seg "+lvl(p,w,h);
+}
+function spark(){
+  const W=300,H=64,max=Math.max(1024,...hRx,...hTx);
+  const pts=a=>a.map((v,i)=>`${(W*(i+HIST-a.length)/(HIST-1)).toFixed(1)},${(H-2-(H-6)*v/max).toFixed(1)}`).join(" ");
+  let grid="";for(let i=1;i<4;i++)grid+=`<path d="M0 ${H*i/4}H${W}" stroke="#1E4A3C" stroke-width="1" vector-effect="non-scaling-stroke" stroke-dasharray="2 4"/>`;
+  const rx=pts(hRx),tx=pts(hTx),x0=(W*(HIST-hRx.length)/(HIST-1)).toFixed(1);
+  $("spark").innerHTML=`<defs><linearGradient id="gf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.primary}" stop-opacity=".35"/><stop offset="1" stop-color="${C.primary}" stop-opacity="0"/></linearGradient></defs>`+grid+
+   (hRx.length>1?`<polygon points="${x0},${H} ${rx} ${W},${H}" fill="url(#gf)"/><polyline points="${rx}" fill="none" stroke="${C.primary}" stroke-width="1.5" vector-effect="non-scaling-stroke" style="filter:drop-shadow(0 0 3px ${C.primary})"/>`+
+   `<polyline points="${tx}" fill="none" stroke="${C.accent}" stroke-width="1.2" vector-effect="non-scaling-stroke" stroke-dasharray="3 2"/>`:"");
+}
+function upt(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return "Up "+(d?d+"d ":"")+(d||h?h+"h ":"")+m+"m"}
+async function pollSys(){
+  try{
+    const j=await (await fetch("/api/sys",{cache:"no-store"})).json();if(!j.mem)return;
+    const mhz=j.cores.map(c=>c.mhz).filter(Boolean),ghz=mhz.length?(Math.max(...mhz)/1000).toFixed(1)+" GHz · ":"";
+    setGauge("gCpu",j.cpu,`${ghz}load ${j.load[0]??"–"}`);
+    const used=j.mem.total-j.mem.avail;setGauge("gMem",100*used/j.mem.total,`${gb(used)} / ${gb(j.mem.total)} GB`);
+    const cs=$("cores");if(cs.children.length!==j.cores.length)cs.innerHTML=j.cores.map(()=>`<div class="core"><div class="bar"><i></i></div><span class="caption"></span></div>`).join("");
+    j.cores.forEach((c,i)=>{const b=cs.children[i].querySelector("i");b.style.height=Math.max(2,Math.min(100,c.pct))+"%";b.style.background=lvlCol(c.pct,75,90);
+      cs.children[i].querySelector(".caption").textContent=c.mhz?(c.mhz/1000).toFixed(1):"C"+c.id});
+    if(j.temp!=null){$("tTemp").textContent=Math.round(j.temp)+"°C";setSeg("sTemp",(j.temp-20)/60*100,58,75)}
+    const b=j.bat||{};if(b.pct!=null){$("tBat").textContent=Math.round(b.pct)+"%";setSeg("sBat",b.pct,101,101);$("cBat").textContent=[b.status,b.temp!=null?Math.round(b.temp)+"°C":""].filter(Boolean).join(" · ")}
+    const su=j.swap.total-j.swap.free,sp=j.swap.total?100*su/j.swap.total:0;$("tSwap").textContent=Math.round(sp)+"%";setSeg("sSwap",sp,60,85);$("cSwap").textContent=`${gb(su)} / ${gb(j.swap.total)} GB`;
+    const du=j.disk.total-j.disk.free,dp=100*du/j.disk.total;$("tDisk").textContent=Math.round(dp)+"%";setSeg("sDisk",dp,80,92);$("cDisk").textContent=`${Math.round(j.disk.free/1073741824)} GB free`;
+    hRx.push(j.net.rx);hTx.push(j.net.tx);if(hRx.length>HIST){hRx.shift();hTx.shift()}
+    $("nRx").textContent=rate(j.net.rx);$("nTx").textContent=rate(j.net.tx);spark();
+    const ks=Object.keys(SVCN).filter(k=>j.svc[k]),maxR=Math.max(1,...ks.map(k=>j.svc[k].rss));
+    $("load").innerHTML=`<div class="ln"><span class="label" style="color:var(--dim)">Load by service</span><span class="label" style="color:var(--dim)">CPU</span><span class="label" style="color:var(--dim);text-align:right;min-width:52px">RAM</span></div>`+
+      ks.map(k=>{const s=j.svc[k];return `<div class="ln"><span>${SVCN[k]}</span><span class="caption" style="color:${lvlCol(s.cpu,25,50)}">${s.cpu.toFixed(1)}%</span><span class="caption">${Math.round(s.rss/1048576)} MB</span><div class="lb"><i style="width:${(100*s.rss/maxR).toFixed(1)}%"></i></div></div>`}).join("");
+    $("upt").textContent=upt(j.uptime);
+  }catch(e){}
+}
+gaugeSvg("gCpu","CPU");gaugeSvg("gMem","Memory");pollSys();setInterval(pollSys,2000);
+hudAll();bind();poll();setInterval(poll,3000);
+document.fonts.ready.then(hudAll);
+if("serviceWorker" in navigator&&isSecureContext)navigator.serviceWorker.register("/sw.js").catch(()=>{});
+// Install button: shown only when Chrome says the app can be installed (beforeinstallprompt).
+// The /api/ping?ev=... calls only leave a line in the panel log, for diagnosing installs.
+const standalone=matchMedia("(display-mode: standalone)").matches;
+fetch("/api/ping?ev=load&standalone="+standalone+"&ua="+encodeURIComponent(navigator.userAgent)).catch(()=>{});
+let deferredInstall=null;
+addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredInstall=e;$("inst").hidden=false;hudAll();fetch("/api/ping?ev=installable").catch(()=>{})});
+$("inst").onclick=async()=>{if(!deferredInstall)return;deferredInstall.prompt();const r=await deferredInstall.userChoice;
+  fetch("/api/ping?ev=choice-"+r.outcome).catch(()=>{});deferredInstall=null;$("inst").hidden=true};
+addEventListener("appinstalled",()=>{$("inst").hidden=true;fetch("/api/ping?ev=installed").catch(()=>{})});
+</script></body></html>

@@ -1,0 +1,15 @@
+[Unit]
+Description=Cloudflare Tunnel for rop7p
+After=network-online.target nginx.service
+Wants=network-online.target
+ConditionFirmware=device-tree-compatible(oneplus,guacamole)
+ConditionPathExists=/etc/cloudflared/token
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 run --token-file /etc/cloudflared/token
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

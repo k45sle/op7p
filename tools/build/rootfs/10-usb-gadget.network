@@ -1,0 +1,15 @@
+# USB gadget link (usb-gadget-net puts the phone at 192.0.2.1, DHCP for the host).
+[Match]
+MACAddress=02:66:00:00:00:01
+
+[Network]
+Address=192.0.2.1/24
+DHCPServer=yes
+IPv6AcceptRA=no
+LinkLocalAddressing=no
+
+[DHCPServer]
+PoolOffset=2
+PoolSize=10
+EmitDNS=no
+EmitRouter=no

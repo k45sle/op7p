@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * op7p: OnePlus 7 Pro (guacamole) as a headless, always-on server.
+ *
+ * On top of sm8150-oneplus-guacamole.dts this adds what our build needs; tools/kcheck checks it:
+ *  - qcom,msm-id and qcom,board-id as in the stock DT, so ABL picks this DTB;
+ *  - the stock reserved-memory map, read from the phone's own live FDT (stock/live-fdt.dtb,
+ *    2026-12-04): the modem image spans 160 MiB from 0x8dc00000, so the PIL regions above it
+ *    sit where stock puts them, not where sm8150-oneplus-common.dtsi does;
+ *  - rmtfs where stock Android maps it, with its guard pages;
+ *  - ramoops at the stock address, so a crash log survives a watchdog reset;
+ *  - the PM8150B charger with a simple-battery node whose float voltage is the 70 % backstop;
+ *  - the bq27411 fuel gauge, read-only: no monitored-battery, so its data memory is never written;
+ *  - Wi-Fi supplies (the regulators stock powers WCN3990 from) and the MAC the LAN already knows;
+ *  - PON reboot modes, so "reboot bootloader" reaches fastboot;
+ *  - the TCSR register holding the boot firmware's download-mode cookie, so qcom_scm can clear it.
+ */
+
+#include "sm8150-oneplus-guacamole.dts"
+
+/* Replaced below: sm8150-oneplus-common.dtsi puts it at 0xf2901000, without guard pages */
+/delete-node/ &rmtfs_mem;
+/delete-node/ &framebuffer0;
+
+/ {
+	qcom,msm-id = <0x153 0x20000>;
+	qcom,board-id = <8 0>;
+
+	aliases {
+		/delete-property/ display0;
+	};
+
+	chosen {
+		/delete-property/ stdout-path;
+	};
+
+	panel_avdd_1p8: panel-avdd-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_avdd_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 130 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&panel_avdd_default>;
+		pinctrl-names = "default";
+	};
+
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <4000000>;
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4400000>;
+		/*
+		 * Hardware backstop for the 70 % cap: the charger stops at this float voltage whatever
+		 * userspace does; the hold daemon keeps the cell at 66-70 % below it. Measured
+		 * 2026-12-04: the cell rests at 4009-4011 mV at 70 % (0 mA, ~50 min after the hold
+		 * engaged), so the floored 4.0 V stands. qcom_smbx rounds down to 10 mV.
+		 */
+		constant-charge-voltage-max-microvolt = <4000000>;
+		constant-charge-current-max-microamp = <1000000>;
+		charge-term-current-microamp = <200000>;
+	};
+
+	reserved-memory {
+		/* Stock regions that sm8150.dtsi does not reserve at all */
+		memory@85e40000 {
+			reg = <0x0 0x85e40000 0x0 0xc0000>;	/* rest of stock xbl_aop_mem */
+			no-map;
+		};
+
+		memory@a4c00000 {
+			reg = <0x0 0xa4c00000 0x0 0x3c00000>;	/* stock cdsp_sec_regions */
+			no-map;
+		};
+
+		ramoops@a9800000 {
+			compatible = "ramoops";
+			reg = <0x0 0xa9800000 0x0 0x400000>;
+			record-size = <0x40000>;
+			console-size = <0x100000>;
+			pmsg-size = <0x100000>;
+			ecc-size = <16>;
+		};
+
+		memory@ac200000 {
+			reg = <0x0 0xac200000 0x0 0x100000>;	/* stock param_mem */
+			no-map;
+		};
+
+		memory@ac300000 {
+			reg = <0x0 0xac300000 0x0 0xb00000>;	/* stock mtp_mem */
+			no-map;
+		};
+
+		/*
+		 * Stock allocates rmtfs at boot (a dynamic rmtfs_sharedmem node with
+		 * qcom,guard-memory) and maps it at 0xfa501000+0x200000 (/sys/class/uio/uio0,
+		 * 2026-12-04): 2 MiB with an unused 4 KiB page on each side, which
+		 * qcom,use-guard-pages reproduces. The rmtfs daemon tells the modem this address at
+		 * run time, so any free spot would do in principle; stock's is the one this modem
+		 * firmware runs with.
+		 */
+		rmtfs_mem: memory@fa500000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x0 0xfa500000 0x0 0x202000>;
+			no-map;
+			qcom,use-guard-pages;
+
+			qcom,client-id = <1>;
+			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
+		};
+	};
+};
+
+/*
+ * Stock addresses and sizes. tz_mem covers stock "removed_regions" (the rmtfs region that
+ * sm8150.dtsi puts inside it is deleted by sm8150-oneplus-common.dtsi); fb_mem covers stock
+ * "cont_splash_region".
+ */
+&tz_mem { reg = <0x0 0x86200000 0x0 0x5500000>; };
+&mpss_mem { reg = <0x0 0x8dc00000 0x0 0xa000000>; };
+&venus_mem { reg = <0x0 0x97c00000 0x0 0x500000>; };
+&slpi_mem { reg = <0x0 0x98100000 0x0 0x1400000>; };
+&ipa_fw_mem { reg = <0x0 0x99500000 0x0 0x10000>; };
+&ipa_gsi_mem { reg = <0x0 0x99510000 0x0 0x5000>; };
+&gpu_mem { reg = <0x0 0x99515000 0x0 0x2000>; };
+&spss_mem { reg = <0x0 0x99600000 0x0 0x100000>; };
+&cdsp_mem { reg = <0x0 0x99700000 0x0 0x1400000>; };
+&fb_mem { reg = <0x0 0x9c000000 0x0 0x2400000>; };
+
+/*
+ * Reboot reasons for ABL, as pm8998.dtsi and sm8150-hdk.dts give them: "reboot bootloader" from Linux
+ * must land in fastboot (the remote rescue path). pm8150.dtsi leaves them out.
+ */
+&pon {
+	mode-bootloader = <0x2>;
+	mode-recovery = <0x1>;
+};
+
+/*
+ * The boot firmware arms a download-mode cookie in TCSR_BOOT_MISC_DETECT (0x1fd3000, downstream's
+ * "tcsr-boot-misc-detect"). qcom_scm clears it at probe and on a clean shutdown, but only through
+ * qcom,dload-mode: the SET_DLOAD_MODE SCM call it falls back to does not clear it on SM8150. With the
+ * cookie armed, every reset Linux does not mark clean (panic, watchdog bite, a hung shutdown) ends in
+ * Qualcomm crashdump mode (USB 05c6:900e, black screen) until someone holds the keys: seen here
+ * 2026-12-05 on a reboot with the modem running. Same node and offset as sm8250.dtsi and the
+ * guacamole_nura port (from hotdog-linux-bringup patch 0098).
+ */
+&soc {
+	tcsr: syscon@1fc0000 {
+		compatible = "qcom,sm8150-tcsr", "syscon";
+		reg = <0x0 0x01fc0000 0x0 0x30000>;
+	};
+};
+
+&scm {
+	qcom,dload-mode = <&tcsr 0x13000>;
+};
+
+&pm8150b_charger {
+	monitored-battery = <&battery>;
+	status = "okay";
+};
+
+&i2c8 {
+	/* FIFO mode only: SE DMA wedges on SM8150 (patch 0001) and GPI DMA is not needed */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/* Stock calls it bq27541; its registers follow the bq27411 layout */
+	fuel-gauge@55 {
+		compatible = "ti,bq27411";
+		reg = <0x55>;
+		power-supplies = <&pm8150b_charger>;
+	};
+};
+
+&wifi {
+	vdd-0.8-cx-mx-supply = <&vreg_l1a_0p75>;
+	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
+	vdd-1.3-rfa-supply = <&vreg_l2c_1p3>;
+	vdd-3.3-ch0-supply = <&vreg_l11c_3p3>;
+	/* Replace with your own device MAC read from the phone (persist/modemst); this placeholder is locally administered. */
+	local-mac-address = [02 00 00 00 00 01];
+};
+
+&tlmm {
+	panel_avdd_default: panel-avdd-default {
+		pins = "gpio130";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	panel_te_default: panel-te-default {
+		pins = "gpio8";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	vdda-supply = <&vreg_l3c_1p2>;
+	status = "okay";
+
+	display_panel: panel@0 {
+		compatible = "samsung,oneplus-dsc";
+		reg = <0>;
+		vddio-supply = <&vreg_l14a_1p8>;
+		avdd-supply = <&panel_avdd_1p8>;
+		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&panel_te_default>;
+		pinctrl-names = "default";
+		status = "okay";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+	status = "okay";
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a_0p875>;
+	status = "okay";
+};

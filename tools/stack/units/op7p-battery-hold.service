@@ -1,0 +1,14 @@
+[Unit]
+Description=OP7P 70% Battery Hold Daemon
+After=local-fs.target
+ConditionPathExistsGlob=/sys/class/power_supply/*/charge_behaviour
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/op7p-battery-hold
+ExecStopPost=-/bin/sh -c 'for f in /sys/class/power_supply/*/charge_behaviour; do [ -w "$f" ] && echo auto > "$f"; done'
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

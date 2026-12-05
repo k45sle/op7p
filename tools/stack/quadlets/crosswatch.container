@@ -1,0 +1,36 @@
+[Unit]
+Description=CrossWatch media sync
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+# TODO(M7 prod): pin digest (Image=...@sha256:<digest>) while keeping AutoUpdate=registry.
+Image=ghcr.io/cenodude/crosswatch:latest
+ContainerName=crosswatch
+AutoUpdate=registry
+Notify=healthy
+PublishPort=127.0.0.1:8787:8787
+Environment=WEB_HOST=0.0.0.0
+Environment=WEB_PORT=8787
+Environment=RUNTIME_DIR=/config
+Environment=TZ=America/Chicago
+Volume=/var/lib/op7p/crosswatch:/config:rw
+Tmpfs=/tmp:size=128m,mode=1777
+HealthCmd=["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3)"]
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+MemoryMax=768M
+MemoryHigh=512M
+CPUWeight=50
+OOMScoreAdjust=200
+
+[Install]
+WantedBy=multi-user.target

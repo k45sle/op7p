@@ -1,0 +1,58 @@
+#!/bin/sh
+# usb-gadget-net: CDC-NCM ethernet gadget for the OnePlus 7 Pro (configfs).
+# The phone is 192.0.2.1/24, DHCP for the host; run by usb-gadget.service.
+# IAD class codes + WINNCM compat id so Windows binds its built-in driver.
+set -u
+modprobe libcomposite 2>/dev/null || true
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+G=/sys/kernel/config/usb_gadget/g1
+[ -e $G/UDC ] && [ -n "$(cat $G/UDC 2>/dev/null)" ] && exit 0
+mkdir -p $G && cd $G || exit 1
+echo 0x1d6b > idVendor
+echo 0x0104 > idProduct
+echo 0x0100 > bcdDevice
+echo 0x0200 > bcdUSB
+echo 0xEF > bDeviceClass
+echo 0x02 > bDeviceSubClass
+echo 0x01 > bDeviceProtocol
+mkdir -p strings/0x409
+SERIAL=$(tr -d "\0" < /proc/device-tree/serial-number 2>/dev/null || true)
+[ -n "$SERIAL" ] || SERIAL=$(cut -c1-16 /etc/machine-id 2>/dev/null || echo op7p)
+echo "$SERIAL"       > strings/0x409/serialnumber
+echo "op7p"          > strings/0x409/manufacturer
+echo "OnePlus 7 Pro" > strings/0x409/product
+mkdir -p configs/c.1/strings/0x409
+echo "NCM network" > configs/c.1/strings/0x409/configuration
+echo 250            > configs/c.1/MaxPower
+mkdir -p functions/ncm.usb0
+echo 02:66:00:00:00:01 > functions/ncm.usb0/dev_addr  2>/dev/null || true
+echo 02:66:00:00:00:02 > functions/ncm.usb0/host_addr 2>/dev/null || true
+if [ -d os_desc ]; then
+  echo 1       > os_desc/use
+  echo 0xcd    > os_desc/b_vendor_code
+  echo MSFT100 > os_desc/qw_sign
+  if [ -d functions/ncm.usb0/os_desc/interface.ncm ]; then
+    echo WINNCM > functions/ncm.usb0/os_desc/interface.ncm/compatible_id
+  fi
+  [ -e os_desc/c.1 ] || ln -s configs/c.1 os_desc/
+fi
+[ -e configs/c.1/ncm.usb0 ] || ln -s functions/ncm.usb0 configs/c.1/
+UDC_NAME=""
+for i in $(seq 1 20); do
+  UDC_NAME=$(ls /sys/class/udc 2>/dev/null | head -n1)
+  [ -n "$UDC_NAME" ] && break
+  sleep 1
+done
+[ -n "$UDC_NAME" ] || { echo "usb-gadget-net: no UDC found" >&2; exit 1; }
+echo "$UDC_NAME" > UDC
+IF=""
+for i in $(seq 1 10); do
+  IF=$(ip -o link | awk -F": " "tolower($0) ~ /02:66:00:00:00:01/ {print $2; exit}" | cut -d@ -f1)
+  [ -n "$IF" ] || IF=$(cat functions/ncm.usb0/ifname 2>/dev/null)
+  [ -n "$IF" ] && ip link show "$IF" >/dev/null 2>&1 && break
+  sleep 1
+done
+[ -n "$IF" ] || { echo "usb-gadget-net: gadget interface never appeared" >&2; exit 1; }
+ip addr add 192.0.2.1/24 dev "$IF" 2>/dev/null || true
+ip link set "$IF" up
+echo "usb-gadget-net: $IF up as 192.0.2.1/24 on $UDC_NAME"

@@ -1,0 +1,41 @@
+From b4e94fc9787b910107a3725f90a251193277cfbe Mon Sep 17 00:00:00 2001
+From: op7p <op7p@localhost>
+Date: Sat, 5 Dec 2026 00:14:02 +0000
+Subject: [PATCH 11/14] usb: typec: qcom-pmic-typec: log the port status on
+ VBUS interrupts
+
+op7p: applied from 0023-usb-typec-qcom-pmic-typec-log-port-status-on-vbus-irq.patch
+---
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index 863d4ee07..3efb16db2 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -251,9 +251,21 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
+ 		goto done;
+ 
+ 	switch (irq_data->virq) {
+-	case PMIC_TYPEC_VBUS_IRQ:
++	case PMIC_TYPEC_VBUS_IRQ: {
++		unsigned int misc = 0, sm = 0, usbin = 0;
++
++		regmap_read(pmic_typec_port->regmap,
++			    pmic_typec_port->base + TYPEC_MISC_STATUS_REG, &misc);
++		regmap_read(pmic_typec_port->regmap,
++			    pmic_typec_port->base + TYPEC_SM_STATUS_REG, &sm);
++		/* USBIN_INT_RT_STS of the charger block, for the diagnosis */
++		regmap_read(pmic_typec_port->regmap, 0x1310, &usbin);
++		dev_info(pmic_typec_port->dev,
++			 "vbus irq: misc 0x%02x sm 0x%02x usbin_rt 0x%02x\n",
++			 misc, sm, usbin);
+ 		vbus_change = true;
+ 		break;
++	}
+ 	case PMIC_TYPEC_CC_STATE_IRQ:
+ 	case PMIC_TYPEC_ATTACH_DETACH_IRQ:
+ 		if (!pmic_typec_port->debouncing_cc)
+-- 
+2.47.3
+

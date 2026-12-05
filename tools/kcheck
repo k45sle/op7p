@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+"""kcheck: refuse an op7p kernel that lost a property the phone depends on. Runs in the builder;
+tools/build/kernel/build.sh calls it and stops on any failure.
+
+  kcheck config <.config> <op7p.config> <tree>   required/forbidden symbols, every op7p.config line
+                                                 landed (and names a real symbol), ARCH_QCOM only
+  kcheck tree <tree> <base-commit> <patch-dir>   every patch applied verbatim and in order (subject and
+                                                 git patch-id), the op7p commit holds our DTS and config
+                                                 fragment, no reserved-memory handler claims a region
+                                                 compatible we allow, fw_devlink's supplier list as
+                                                 kcheck reads it, safety-patch markers, tree clean
+  kcheck dtb <op7p.dtb> <stock.dtb> <needs.lock> the DTB against the phone's own FDT: reserved memory
+                                                 (read by the kernel, stock covered, disjoint, in RAM,
+                                                 kept reserved, device regions exact, rmtfs), ramoops,
+                                                 ids, UFS, battery backstop, gauge, Wi-Fi, every device
+                                                 the phone needs able to probe and, with all it reaches,
+                                                 as needs.lock records it; USB gadget, Type-C off,
+                                                 reboot modes, download-mode cookie clearable
+  kcheck lock <op7p.dtb>                         print needs.lock for a reviewed DTB
+  kcheck firmware <packdir> <op7p.dtb>            the M3 pack holds the recipe, hashes match, the modem
+                                                 image fits mpss_mem, board-2.bin parses with every board
+
+Prints one line per check ("ok" or "FAIL") and exits 1 if any check failed.
+"""
+import os
+import re
+import struct
+import subprocess
+import sys
+
+FAILS = 0
+
+
+def check(ok, what, detail=""):
+    global FAILS
+    print(("ok    " if ok else "FAIL  ") + what + (f": {detail}" if detail else ""))
+    if not ok:
+        FAILS += 1
+
+
+# ---------------------------------------------------------------------------------------- config
+# Symbols whose loss breaks boot, the charge cap, recovery or containers, whatever op7p.config says.
+REQUIRED = {
+    # root filesystem without an initramfs
+    "SCSI_UFSHCD": "y", "SCSI_UFSHCD_PLATFORM": "y", "SCSI_UFS_QCOM": "y", "PHY_QCOM_QMP_UFS": "y",
+    "BLK_DEV_SD": "y", "ARM_SMMU": "y", "SM_GCC_8150": "y", "PINCTRL_SM8150": "y",
+    "REGULATOR_QCOM_RPMH": "y", "QCOM_RPMHPD": "y", "INTERCONNECT_QCOM_SM8150": "y",
+    "EFI_PARTITION": "y", "EXT4_FS": "y", "BTRFS_FS": "y", "DEVTMPFS_MOUNT": "y",
+    # watchdog, crash log, reboot into fastboot
+    "QCOM_WDT": "y", "WATCHDOG_HANDLE_BOOT_ENABLED": "y", "PSTORE_RAM": "y", "PSTORE_CONSOLE": "y",
+    "POWER_RESET_QCOM_PON": "y",
+    # charger backstop programmed at probe; gauge
+    "CHARGER_QCOM_SMB2": "y", "I2C_QCOM_GENI": "y", "BATTERY_BQ27XXX_I2C": "ym",
+    # Wi-Fi path: remoteproc and ath10k as modules, so firmware loads from the root filesystem
+    "QCOM_Q6V5_PAS": "m", "ATH10K_SNOC": "m", "QCOM_PD_MAPPER": "ym", "QRTR_SMD": "ym",
+    "QCOM_RMTFS_MEM": "ym",
+    # USB back door
+    "USB_DWC3_QCOM": "y", "USB_CONFIGFS_NCM": "y",
+    # containers
+    "USER_NS": "y", "PID_NS": "y", "NET_NS": "y", "IPC_NS": "y", "MEMCG": "y", "CGROUP_BPF": "y",
+    "SECCOMP_FILTER": "y", "SYSVIPC": "y",
+    # display (M5b status screen)
+    "DRM_MSM": "y", "DRM_MSM_DSI": "y", "DRM_PANEL_SAMSUNG_ONEPLUS_DSC": "y", "SM_DISPCC_8250": "y",
+    "INPUT_EVDEV": "y", "INPUT_PM8941_PWRKEY": "y",
+    # build format
+    "IKCONFIG_PROC": "y", "MODULE_COMPRESS_ZSTD": "y", "DEBUG_INFO_NONE": "y",
+}
+# Symbols that must stay off: gauge NVM writes, sleeping servers, FB/VT (DRM KMS allowed for M5b), unstable release names.
+FORBIDDEN = [
+    "BATTERY_BQ27XXX_DT_UPDATES_NVM", "PM_AUTOSLEEP", "HIBERNATION", "FB", "VT",
+    "DRM_FBDEV_EMULATION", "DRM_SIMPLEDRM", "SYSFB",
+    "FW_LOADER_USER_HELPER", "UEVENT_HELPER", "LOCALVERSION_AUTO", "SCSI_UFS_CRYPTO",
+    # would arm crashdump mode at every boot: a panic or watchdog bite then hangs in 05c6:900e
+    "QCOM_SCM_DOWNLOAD_MODE_DEFAULT",
+]
+CONF_LINE = re.compile(r"^CONFIG_(\w+)=(.*)$")
+UNSET_LINE = re.compile(r"^# CONFIG_(\w+) is not set$")
+KCONFIG_SYM = re.compile(r"^\s*(?:menu)?config\s+(\w+)\s*$", re.M)
+
+
+def read_config(path):
+    vals = {}
+    for line in open(path):
+        line = line.strip()
+        m = CONF_LINE.match(line)
+        if m:
+            vals[m[1]] = m[2]
+            continue
+        m = UNSET_LINE.match(line)
+        if m:
+            vals[m[1]] = "n"
+    return vals
+
+
+def kconfig_symbols(tree):
+    syms = set()
+    for root, dirs, files in os.walk(tree):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for f in files:
+            if f.startswith("Kconfig"):
+                with open(os.path.join(root, f), errors="replace") as fh:
+                    syms.update(KCONFIG_SYM.findall(fh.read()))
+    return syms
+
+
+def cmd_config(config, fragment, tree):
+    cfg = read_config(config)
+    syms = kconfig_symbols(tree)
+
+    for sym, allowed in REQUIRED.items():
+        got = cfg.get(sym, "n")
+        check(got in allowed, f"required CONFIG_{sym}", f"got {got}, want {'/'.join(allowed)}")
+    for sym in FORBIDDEN:
+        got = cfg.get(sym, "n")
+        check(got == "n", f"forbidden CONFIG_{sym}", f"got {got}")
+
+    try:
+        panic = int(cfg.get("PANIC_TIMEOUT", "0"))
+    except ValueError:
+        panic = 0
+    check(panic > 0, "a panic reboots", f"PANIC_TIMEOUT={cfg.get('PANIC_TIMEOUT', 'unset')}")
+    lv = cfg.get("LOCALVERSION", "").strip('"')
+    check(re.fullmatch(r"-sm8150-op7p-[0-9a-f]{8}", lv) is not None,
+          "release string carries the input hash", f"LOCALVERSION={lv!r}")
+
+    wanted, missing = 0, []
+    for n, line in enumerate(open(fragment), 1):
+        m = CONF_LINE.match(line.strip()) or UNSET_LINE.match(line.strip())
+        if not m:
+            continue
+        wanted += 1
+        want, got = m[2] if m.re is CONF_LINE else "n", cfg.get(m[1], "n")
+        if m[1] not in syms:  # an unknown symbol is absent from .config, so "=n" would pass silently
+            missing.append(f"line {n} CONFIG_{m[1]} is no Kconfig symbol")
+        elif got != want:
+            missing.append(f"line {n} CONFIG_{m[1]}={want} (got {got})")
+    check(not missing, f"op7p.config: {wanted - len(missing)} of {wanted} lines landed",
+          "; ".join(missing))
+
+    plat = open(os.path.join(tree, "arch/arm64/Kconfig.platforms")).read()
+    archs = sorted(set(KCONFIG_SYM.findall(plat)))
+    archs = [a for a in archs if a.startswith("ARCH_")]
+    on = [a for a in archs if cfg.get(a, "n") != "n"]
+    check(on == ["ARCH_QCOM"], f"only ARCH_QCOM of {len(archs)} platforms", f"enabled: {on}")
+
+
+# ------------------------------------------------------------------------------------------ tree
+UFS_COMPAT = "qcom,sm8150-ufshc"  # what patch 0003's HS-G3 cap keys on; cmd_dtb checks the DTB has it
+# The only compatibles cmd_dtb lets a fixed reserved region carry; cmd_tree checks that no
+# reserved-memory handler claims one. A handler that fails on a region gives it back to Linux
+# (drivers/of/of_reserved_mem.c), and shared-dma-pool + reusable makes it CMA that Linux allocates.
+RMEM_INERT = ("qcom,cmd-db", "qcom,rmtfs-mem", "ramoops", "removed-dma-pool")
+MARKERS = [
+    ("drivers/ufs/host/ufs-qcom.c",
+     '"' + re.escape(UFS_COMPAT) + r'"\)\s*&&\s*host_params->hs_tx_gear > UFS_HS_G3',
+     "UFS capped at HS-G3 on SM8150"),
+    ("drivers/ufs/host/ufs-qcom.c",
+     r"host_params->hs_tx_gear = host_params->hs_rx_gear = UFS_HS_G3",
+     "UFS cap sets both gears"),
+    ("drivers/power/supply/qcom_smbx.c", r"outside supported range",
+     "SMB5 float voltage range-checked"),
+    ("drivers/power/supply/qcom_smbx.c", r"POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE",
+     "charger supports inhibit-charge"),
+    ("arch/arm64/boot/dts/qcom/Makefile", r"\+= sm8150-oneplus-guacamole-op7p\.dtb",
+     "op7p DTB listed in the DT Makefile"),
+]
+
+
+def patch_subject(path):
+    lines, out, grab = open(path, errors="replace").read().splitlines(), [], False
+    for line in lines:
+        if line.startswith("Subject:"):
+            out, grab = [line[len("Subject:"):].strip()], True
+        elif grab and line[:1] in (" ", "\t"):
+            out.append(line.strip())
+        elif grab:
+            break
+    return re.sub(r"^\[PATCH[^\]]*\]\s*", "", " ".join(out))
+
+
+OP7P_SUBJECT = "op7p: board DTS and config fragment"  # the commit build.sh adds on top
+OP7P_FILES = {  # what that commit changes -> the file next to the patch dir it must equal
+    "arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole-op7p.dts": "sm8150-oneplus-guacamole-op7p.dts",
+    "arch/arm64/configs/op7p.config": "op7p.config",
+    "arch/arm64/boot/dts/qcom/Makefile": None,
+}
+OP7P_MAKEFILE_LINE = "dtb-$(CONFIG_ARCH_QCOM)\t+= sm8150-oneplus-guacamole-op7p.dtb"
+
+
+def patch_id(diff):
+    """git patch-id of a diff, whitespace kept: equal ids mean the same changes."""
+    out = subprocess.run(["git", "patch-id", "--verbatim"], input=diff, check=True,
+                         capture_output=True, text=True).stdout.split()
+    return out[0] if out else None
+
+
+def cmd_tree(tree, base, patchdir):
+    def git(*args):
+        return subprocess.run(["git", "-C", tree, *args], check=True, capture_output=True,
+                              text=True).stdout
+
+    commits = git("rev-list", "--reverse", f"{base}..HEAD").split()
+    patches = sorted(p for p in os.listdir(patchdir) if p.endswith(".patch"))
+    check(patches and len(commits) == len(patches) + 1,
+          f"{len(patches)} patches + the op7p commit on the pin, nothing else",
+          f"{len(commits)} commits for {len(patches)} patches")
+
+    # Patch i is commit i: same subject, same diff. Markers below cover a patch file edited too.
+    bad = []
+    for i, name in enumerate(patches):
+        if i >= len(commits) - 1:
+            bad.append(f"{name}: no commit")
+            continue
+        path, commit = os.path.join(patchdir, name), commits[i]
+        subject = git("log", "-1", "--format=%s", commit).strip()
+        if subject != patch_subject(path):
+            bad.append(f"{name}: commit {commit[:12]} is '{subject}'")
+        elif patch_id(git("show", "--format=", "--no-color", "--no-ext-diff", commit)) != \
+                patch_id(open(path, errors="replace").read()):
+            bad.append(f"{name}: diff differs from commit {commit[:12]}")
+    check(patches and not bad,
+          f"all {len(patches)} patches applied verbatim, in order (subject and git patch-id)",
+          "; ".join(bad))
+
+    problems, top = [], commits[-1] if commits else None
+    if top is None:
+        problems.append("no commits on the pin")
+    else:
+        if git("log", "-1", "--format=%s", top).strip() != OP7P_SUBJECT:
+            problems.append(f"top commit is not '{OP7P_SUBJECT}'")
+        files = sorted(git("diff-tree", "--no-commit-id", "--name-only", "-r", top).split())
+        if files != sorted(OP7P_FILES):
+            problems.append(f"it changes {files}")
+        for rel, mine in OP7P_FILES.items():
+            if mine is None:
+                continue
+            blob = subprocess.run(["git", "-C", tree, "show", f"{top}:{rel}"],
+                                  capture_output=True).stdout
+            with open(os.path.join(patchdir, os.pardir, mine), "rb") as fh:
+                if blob != fh.read():
+                    problems.append(f"{rel} is not {mine}")
+        diff = git("diff", "--no-color", f"{top}~1", top, "--",
+                   "arch/arm64/boot/dts/qcom/Makefile").splitlines()
+        added = [ln[1:] for ln in diff if ln.startswith("+") and not ln.startswith("+++")]
+        removed = [ln[1:] for ln in diff if ln.startswith("-") and not ln.startswith("---")]
+        if added != [OP7P_MAKEFILE_LINE] or removed:
+            problems.append(f"Makefile +{added} -{removed}")
+    check(not problems, "op7p commit: our DTS and config fragment byte for byte, one Makefile line",
+          "; ".join(problems))
+
+    decls = subprocess.run(["git", "-C", tree, "grep", "-h", "-A2", "RESERVEDMEM_OF_DECLARE"],
+                           capture_output=True, text=True).stdout
+    claimed = set(re.findall(r'RESERVEDMEM_OF_DECLARE\(\s*\w+\s*,\s*"([^"]+)"', decls))
+    check(claimed and not claimed & set(RMEM_INERT),
+          "no reserved-memory handler claims a compatible our fixed regions may carry",
+          f"handlers: {sorted(claimed)}, allowed on fixed regions: {list(RMEM_INERT)}")
+
+    # Fdt.needs mirrors fw_devlink: every supplier parser must be one it reads with the same cells.
+    src = open(os.path.join(tree, "drivers/of/property.c"), errors="replace").read()
+    table = re.search(r"of_supplier_bindings\[\] = \{(.*?)\n\};", src, re.S)
+    parsers = re.findall(r"\.parse_prop = parse_(\w+)", table[1]) if table else []
+    defs = {fn: (prop, None if cells == "NULL" else cells.strip('"')) for fn, prop, cells in re.findall(
+        r'^DEFINE_(?:SIMPLE|SUFFIX)_PROP\((\w+), "([^"]+)", (NULL|"[^"]+")\)', src, re.M)}
+    odd = []
+    for fn in parsers:
+        if fn in FW_DEVLINK_OWN:
+            continue
+        prop, cells = defs.get(fn, (None, None))
+        mine = (SUPPLIERS[prop] if prop in SUPPLIERS else cells if prop in NOT_AT_PROBE else
+                None if prop == "-supply" or re.fullmatch(r"pinctrl-\d+", prop or "") else
+                "#gpio-cells" if prop == "-gpio" else "unread")
+        if prop is None or mine != cells:
+            odd.append(f"parse_{fn} ({prop} {cells}): kcheck reads {mine}")
+    check(parsers and not odd, f"Fdt.needs covers fw_devlink's {len(parsers)} supplier parsers",
+          "; ".join(odd))
+
+    for rel, pattern, what in MARKERS:
+        found = re.search(pattern, open(os.path.join(tree, rel), errors="replace").read())
+        check(found is not None, what, "" if found else f"{rel}: /{pattern}/ not found")
+    dirty = git("status", "--porcelain").strip()
+    check(not dirty, "tree clean", dirty[:200])
+
+
+# ------------------------------------------------------------------------------------------- dtb
+STOCK_RMTFS_BASE = 0xfa501000  # stock Android's rmtfs map: /sys/class/uio/uio0/maps/map0, 2026-12-04
+PAGE = 0x1000                  # qcom,use-guard-pages leaves one page unused at each end (rmtfs_mem.c)
+QCOM_SCM_VMID_MSS_MSA = 15     # dt-bindings/firmware/qcom,scm.h: the modem's VM, given the rmtfs buffer
+PON_MODES = {"mode-bootloader": 2, "mode-recovery": 1}  # downstream enum pon_restart_reason
+DLOAD_COOKIE = 0x1fd3000  # TCSR_BOOT_MISC_DETECT: downstream sm8150 "tcsr-boot-misc-detect"; sm8250.dtsi tcsr+0x13000
+# Devices the phone cannot do without. Each must be able to probe: it, its ancestors and every node
+# it needs (Fdt.needs), transitively, enabled.
+NEEDED = [
+    ("qcom,pm8150b-charger", "charger (programs the 70 % float backstop)"),
+    ("ti,bq27411", "fuel gauge (the hold daemon reads it)"),
+    ("qcom,wcn3990-wifi", "Wi-Fi (remote access)"),
+    ("qcom,sm8150-mpss-pas", "modem (runs the Wi-Fi firmware)"),
+    ("qcom,scm", "SCM (the modem and rmtfs call it)"),
+    (UFS_COMPAT, "UFS (root filesystem)"),
+    ("qcom,pm8998-pon", "PON (reboot modes)"),
+    ("qcom,kpss-wdt", "watchdog (hang recovery)"),
+    ("snps,dwc3", "USB controller (gadget back door)"),
+]
+# Properties that name nodes a device needs at probe -> the provider property counting the cells
+# after each phandle (None: phandles only; a number: that many cells). fw_devlink's supplier list (drivers/of/property.c)
+# without post-init-providers, plus phandles these drivers resolve at probe. Fdt.needs adds
+# "*-supply", "pinctrl-<n>", "gpio(s)", "*-gpio(s)" and interrupt parents.
+SUPPLIERS = {
+    "clocks": "#clock-cells", "interconnects": "#interconnect-cells", "iommus": "#iommu-cells",
+    "mboxes": "#mbox-cells", "io-channels": "#io-channel-cells", "io-backends": "#io-backend-cells",
+    "dmas": "#dma-cells", "power-domains": "#power-domain-cells", "hwlocks": "#hwlock-cells",
+    "extcon": None, "nvmem-cells": "#nvmem-cell-cells", "phys": "#phy-cells",
+    "wakeup-parent": None, "pwms": "#pwm-cells", "resets": "#reset-cells", "leds": None,
+    "backlight": None, "panel": None, "msi-parent": "#msi-cells",
+    "access-controllers": "#access-controller-cells", "pses": "#pse-cells",
+    "power-supplies": None, "interrupts-extended": "#interrupt-cells",
+    # resolved at probe: platform_probe() applies assigned clocks; remoteproc and rmtfs lookups; the
+    # charger reads its battery node (power_supply_get_battery_info, whatever its status)
+    "assigned-clocks": "#clock-cells", "assigned-clock-parents": "#clock-cells",
+    "memory-region": None, "qcom,qmp": None, "qcom,smem-states": "#qcom,smem-state-cells",
+    "monitored-battery": None,
+    # probe defers until the provider registers: interconnects their BCM voter (bcm-voter.c), a GPIO
+    # chip the pin controller its range names (gpiolib-of.c, a fixed 3 cells)
+    "qcom,bcm-voters": None, "gpio-ranges": 3,
+}
+OPTIONAL_CELLS = ("#nvmem-cell-cells", "#msi-cells")  # absent means 0 (nvmem/core.c, of/irq.c)
+# fw_devlink suppliers Fdt.needs does not follow: a node the phone needs that has one fails closed.
+UNMODELED = ("iommu-map", "interrupt-map", "remote-endpoint")
+# Other properties holding phandles: needs.lock records the nodes they name, not phandle numbers.
+REFS = {"interrupt-parent": None, "operating-points-v2": None, "domain-idle-states": None,
+        "qcom,ice": None, "qcom,dload-mode": 1}  # qcom,dload-mode: <&syscon offset>  # qcom,ice: read only with SCSI_UFS_CRYPTO, which cmd_config forbids
+# fw_devlink's parsers (drivers/of/property.c) that are no DEFINE_*_PROP -> how Fdt.needs handles
+# them. cmd_tree fails on a parser that is neither, or a DEFINE_*_PROP that SUPPLIERS reads otherwise.
+FW_DEVLINK_OWN = {"gpios": "*-gpios", "gpio_compat": "gpio(s) unless gpio-hog",
+                  "interrupts": "Fdt.irq_parent", "iommu_maps": "UNMODELED",
+                  "interrupt_map": "UNMODELED", "remote_endpoint": "UNMODELED"}
+NOT_AT_PROBE = ("post-init-providers",)  # FWLINK_FLAG_IGNORE: the device probes without it
+LOCK_SKIP = ("status", "phandle", "linux,phandle")  # status is Fdt.unmet's; phandle numbers churn
+
+
+class Fdt:
+    """The few libfdt reads we need, with node paths."""
+
+    def __init__(self, path):
+        import libfdt
+        self.lib = libfdt
+        self.fdt = libfdt.Fdt(open(path, "rb").read())
+        self.nodes = {}  # path -> offset
+        self._walk(0, "")
+        self._phandles = None
+
+    def _walk(self, off, path):
+        self.nodes[path or "/"] = off
+        q = [self.lib.FDT_ERR_NOTFOUND]
+        sub = self.fdt.first_subnode(off, quiet=q)
+        while sub >= 0:
+            self._walk(sub, f"{path}/{self.fdt.get_name(sub)}")
+            sub = self.fdt.next_subnode(sub, quiet=q)
+
+    def prop(self, path, name):
+        p = self.fdt.getprop(self.nodes[path], name, quiet=[self.lib.FDT_ERR_NOTFOUND])
+        return None if isinstance(p, int) else bytes(p)
+
+    def cells(self, path, name):
+        b = self.prop(path, name)
+        return None if b is None else list(struct.unpack(f">{len(b) // 4}I", b))
+
+    def compatible(self, path):
+        b = self.prop(path, "compatible")
+        return [] if b is None else b.rstrip(b"\0").decode().split("\0")
+
+    def find(self, compat):
+        return [p for p in self.nodes if compat in self.compatible(p)]
+
+    def okay(self, path):
+        s = self.prop(path, "status")
+        return s is None or s.rstrip(b"\0") in (b"okay", b"ok")
+
+    def enabled(self, path):
+        """status okay on the node and on every ancestor."""
+        while True:
+            if not self.okay(path):
+                return False
+            if path == "/":
+                return True
+            path = path.rsplit("/", 1)[0] or "/"
+
+    def by_phandle(self, ph):
+        if self._phandles is None:  # "phandle" only: dtc emits no linux,phandle, so those fail closed
+            self._phandles = {}
+            for p in self.nodes:
+                c = self.cells(p, "phandle")
+                if c:
+                    self._phandles.setdefault(c[0], p)
+        return self._phandles.get(ph)
+
+    def propnames(self, path):
+        q, out = [self.lib.FDT_ERR_NOTFOUND], []
+        off = self.fdt.first_property_offset(self.nodes[path], quiet=q)
+        while off >= 0:
+            out.append(self.fdt.get_property_by_offset(off).name)
+            off = self.fdt.next_property_offset(off, quiet=q)
+        return out
+
+    def kind(self, path, name):
+        """(needed at probe, provider cells property or None) if the property names nodes."""
+        if name in SUPPLIERS:
+            return True, SUPPLIERS[name]
+        if name.endswith("-supply") or re.fullmatch(r"pinctrl-\d+", name):
+            return True, None
+        if name.endswith(("-gpio", "-gpios")) or (
+                name in ("gpio", "gpios") and self.prop(path, "gpio-hog") is None):
+            return True, "#gpio-cells"
+        if name in REFS:
+            return False, REFS[name]
+        return None
+
+    def entries(self, path, name, cells):
+        """[(node, specifier)] of a phandle list: node "" for an empty entry; None, with the rest
+        of the cells, where an entry resolves nowhere or is cut short (parsing stops)."""
+        vals, out, i = self.cells(path, name) or [], [], 0
+        while i < len(vals):
+            if vals[i] == 0:
+                out.append(("", []))
+                i += 1
+                continue
+            t = self.by_phandle(vals[i])
+            if isinstance(cells, int):  # a fixed count
+                n = cells
+            else:
+                n = self.cells(t, cells) if t and cells else [0]
+                n = None if n is None and cells not in OPTIONAL_CELLS else (n or [0])[0]
+            if t is None or n is None or i + 1 + n > len(vals):
+                return out + [(None, vals[i:])]
+            out.append((t, vals[i + 1:i + 1 + n]))
+            i += 1 + n
+        return out
+
+    def irq_parent(self, path):
+        """The controller a node's interrupts go to, as of_irq_find_parent() finds it."""
+        while True:
+            ip = self.cells(path, "interrupt-parent")
+            path = self.by_phandle(ip[0]) if ip else None if path == "/" else path.rsplit("/", 1)[0] or "/"
+            if path is None or self.prop(path, "#interrupt-cells") is not None:
+                return path
+
+    def needs(self, path):
+        """(property, node) for each node this one needs at probe; node None where kcheck cannot
+        resolve one (dangling phandle, missing cells) or does not follow the property (UNMODELED)."""
+        out = []
+        for name in self.propnames(path):
+            k = self.kind(path, name)
+            if name in UNMODELED:
+                out.append((name, None))
+            elif k and k[0]:
+                out += [(name, t) for t, _ in self.entries(path, name, k[1]) if t != ""]
+        if self.prop(path, "interrupts") is not None:
+            out.append(("interrupts", self.irq_parent(path)))
+        return out
+
+    def walk(self, root):
+        """(node, how it was reached) for root, its ancestors and all they need, transitively, once
+        each; node None for a need kcheck cannot resolve."""
+        seen, todo = set(), [(root, "")]
+        while todo:
+            path, via = todo.pop()
+            if path is not None:
+                if path in seen:
+                    continue
+                seen.add(path)
+                if path != "/":
+                    todo.append((path.rsplit("/", 1)[0] or "/", f"parent of {path}"))
+                todo += [(t, f"{name} of {path}") for name, t in self.needs(path)]
+            yield path, via
+
+    def unmet(self, root):
+        """(nodes walked, problems): root, its ancestors and all it needs, transitively, enabled.
+        Stricter than the kernel, which reads /reserved-memory and /firmware children and
+        OF_DECLARE providers whatever their parent's status: it fails closed."""
+        n, bad = 0, []
+        for path, via in self.walk(root):
+            if path is None:
+                bad.append(f"unresolvable {via}")
+                continue
+            n += 1
+            if not self.okay(path):
+                bad.append(f"{path} disabled" + (f" ({via})" if via else ""))
+        return n, bad
+
+    def show(self, path, name):
+        """A property's value as needs.lock records it: phandles as node paths."""
+        b, k = self.prop(path, name), self.kind(path, name)
+        if k and b:
+            return ", ".join("<" + ("&" + t if t else "0" if t == "" else "??") + "".join(
+                f" {a:#x}" for a in args) + ">" for t, args in self.entries(path, name, k[1]))
+        if not b:
+            return ""
+        if b[-1] == 0 and b"\0\0" not in b and all(32 <= c < 127 or c == 0 for c in b):
+            return " ".join(f'"{s}"' for s in b[:-1].decode().split("\0"))
+        if len(b) % 4 == 0:
+            return "<" + " ".join(f"{c:#x}" for c in struct.unpack(f">{len(b) // 4}I", b)) + ">"
+        return "[" + b.hex(" ") + "]"
+
+    def reg(self, path):
+        """[(base, size)] of a node's reg, in its parent's #address-cells and #size-cells."""
+        parent = path.rsplit("/", 1)[0] or "/"
+        ac = (self.cells(parent, "#address-cells") or [2])[0]
+        sc = (self.cells(parent, "#size-cells") or [1])[0]
+        cells, out = self.cells(path, "reg") or [], []
+        for i in range(0, len(cells) - ac - sc + 1, ac + sc):
+            base = size = 0
+            for c in cells[i:i + ac]:
+                base = base << 32 | c
+            for c in cells[i + ac:i + ac + sc]:
+                size = size << 32 | c
+            out.append((base, size))
+        return out
+
+    def regions(self):
+        """(name, base, size, no-map) of every enabled fixed /reserved-memory region."""
+        out = []
+        for path in self.nodes:
+            if path.startswith("/reserved-memory/") and path.count("/") == 2 and self.okay(path):
+                nomap = self.prop(path, "no-map") is not None
+                out += [(path.split("/")[-1], b, s, nomap) for b, s in self.reg(path)]
+        return out
+
+
+def uncovered(base, size, intervals):
+    """Parts of [base, base+size) that no interval covers."""
+    gaps, pos, end = [], base, base + size
+    for b, s in sorted(intervals):
+        if b + s <= pos or b >= end:
+            continue
+        if b > pos:
+            gaps.append((pos, b))
+        pos = max(pos, b + s)
+        if pos >= end:
+            break
+    if pos < end:
+        gaps.append((pos, end))
+    return gaps
+
+
+def needed_roots(f):
+    """(compat, what, enabled nodes, nodes, the one to walk or None) for each NEEDED device."""
+    out = []
+    for compat, what in NEEDED:
+        found = f.find(compat)
+        live = [p for p in found if f.enabled(p)]
+        out.append((compat, what, live, found,
+                    live[0] if len(live) == 1 else found[0] if len(found) == 1 else None))
+    return out
+
+
+def lock_lines(f):
+    """Every property (but LOCK_SKIP) of every node the NEEDED devices' walks reach."""
+    nodes = set()
+    for *_, root in needed_roots(f):
+        if root:
+            nodes |= {p for p, _ in f.walk(root) if p}
+    out = []
+    for p in sorted(nodes):
+        for n in sorted(set(f.propnames(p)) - set(LOCK_SKIP)):
+            v = f.show(p, n)
+            out.append(f"{p} {n}" + (f" = {v}" if v else ""))
+    return out
+
+
+def cmd_lock(dtb):
+    print("# needs.lock: every property of each device tools/kcheck NEEDED lists and of every node it")
+    print("# reaches (Fdt.walk: ancestors and what it needs, transitively), phandles as node paths, status")
+    print("# left to Fdt.unmet. `kcheck dtb` refuses a DTB that differs. Written by `kcheck lock <dtb>` from")
+    print("# a reviewed DTB; regenerate only for a deliberate change and review the diff.")
+    for line in lock_lines(Fdt(dtb)):
+        print(line)
+
+
+def cmd_dtb(dtb, stock, lock):
+    ours, ref = Fdt(dtb), Fdt(stock)
+
+    for prop in ("qcom,msm-id", "qcom,board-id"):
+        check(ours.prop("/", prop) == ref.prop("/", prop) and ref.prop("/", prop) is not None,
+              f"{prop} as stock", f"ours {ours.cells('/', prop)}, stock {ref.cells('/', prop)}")
+
+    # The kernel reads each region's reg in the root's cells and skips the whole node unless its
+    # cells equal the root's and it has ranges (of_reserved_mem.c, __reserved_mem_check_root).
+    rm, cellp = "/reserved-memory", ("#address-cells", "#size-cells")
+    check(rm in ours.nodes and ours.prop(rm, "ranges") is not None
+          and all(ours.cells("/", c) is not None and ours.cells(rm, c) == ours.cells("/", c) for c in cellp),
+          "reserved-memory node as the kernel reads it (root's cells, ranges)",
+          rm in ours.nodes and f"root {[ours.cells('/', c) for c in cellp]}, {rm} "
+          f"{[ours.cells(rm, c) for c in cellp]}, ranges {ours.prop(rm, 'ranges') is not None}")
+
+    mine = ours.regions()
+    all_iv = [(b, s) for _, b, s, _ in mine]
+    nomap_iv = [(b, s) for _, b, s, nm in mine if nm]
+    bad = []
+    stock_regions = ref.regions()
+    for name, b, s, nm in stock_regions:
+        gaps = uncovered(b, s, nomap_iv if nm else all_iv)
+        if gaps:
+            bad.append(f"{name} {b:#x}+{s:#x}{' no-map' if nm else ''} open at "
+                       + ",".join(f"{g0:#x}-{g1:#x}" for g0, g1 in gaps))
+    check(stock_regions and not bad,
+          f"all {len(stock_regions)} stock fixed reserved regions covered (no-map where stock is)",
+          "; ".join(bad))
+
+    fixed = sorted((b, s, n) for n, b, s, _ in mine)
+    clash = [f"{n0} {b0:#x}+{s0:#x} / {n1} {b1:#x}+{s1:#x}"
+             for i, (b0, s0, n0) in enumerate(fixed) for b1, s1, n1 in fixed[i + 1:]
+             if b1 < b0 + s0 and b0 < b1 + s1]
+    check(mine and not clash, f"our {len(mine)} reserved regions pairwise disjoint", "; ".join(clash))
+
+    rpaths = sorted({f"/reserved-memory/{n}" for n, *_ in mine})
+    loose = [f"{p}: " + ("reusable" if ours.prop(p, "reusable") is not None else f"{ours.compatible(p)}")
+             for p in rpaths
+             if ours.prop(p, "reusable") is not None or not set(ours.compatible(p)) <= set(RMEM_INERT)]
+    check(mine and not loose, f"our {len(rpaths)} fixed regions stay reserved (none reusable, "
+          f"compatibles only from {', '.join(RMEM_INERT)})", "; ".join(loose))
+
+    mem = [p for p in ref.nodes if ref.prop(p, "device_type") == b"memory\0"]
+    banks = ref.reg(mem[0]) if len(mem) == 1 else []
+    outside = [f"{n} {b:#x}+{s:#x}" for n, b, s, _ in mine if uncovered(b, s, banks)]
+    check(banks and not outside, f"all reserved regions inside the {len(banks)} stock RAM banks",
+          "; ".join(outside))
+
+    # Regions that enabled devices use (smem, firmware, Wi-Fi) must be stock's exactly: firmware
+    # and TZ expect them there.
+    stock_exact = {(b, s, nm) for _, b, s, nm in stock_regions}
+    used, inexact = [], []
+    for p in ours.nodes:
+        phs = ours.cells(p, "memory-region")
+        if phs is None or not ours.enabled(p):
+            continue
+        for ph in phs:
+            t = ours.by_phandle(ph)
+            nm = t is not None and ours.prop(t, "no-map") is not None
+            for b, s in ours.reg(t) if t else [(None, None)]:
+                used.append(p.rsplit("/", 1)[-1])
+                if (b, s, nm) not in stock_exact:
+                    inexact.append(f"{p} -> {t} {b}+{s}")
+    check(used and not inexact, f"the {len(used)} regions enabled devices use are stock regions exactly",
+          "; ".join(inexact) or ", ".join(used))
+
+    # rmtfs: stock allocates it at boot, so its base comes from the live system (STOCK_RMTFS_BASE);
+    # size, guard pages and client id come from stock's rmtfs_sharedmem node.
+    srm = [p for p in ref.nodes if "qcom,sharedmem-uio" in ref.compatible(p)
+           and (ref.prop(p, "reg-names") or b"").rstrip(b"\0") == b"rmtfs"]
+    rmt = [p for p in ours.find("qcom,rmtfs-mem") if ours.enabled(p)]
+    want = got = None
+    if len(srm) == 1 and len(ref.reg(srm[0])) == 1 and ref.reg(srm[0])[0][0] == 0:
+        want = (STOCK_RMTFS_BASE, ref.reg(srm[0])[0][1], True,
+                ref.prop(srm[0], "qcom,guard-memory") is not None,
+                ref.cells(srm[0], "qcom,client-id"), [QCOM_SCM_VMID_MSS_MSA])
+    if len(rmt) == 1 and len(ours.reg(rmt[0])) == 1:
+        (b, s), = ours.reg(rmt[0])
+        guard = ours.prop(rmt[0], "qcom,use-guard-pages") is not None
+        if guard:
+            b, s = b + PAGE, s - 2 * PAGE
+        got = (b, s, ours.prop(rmt[0], "no-map") is not None, guard,
+               ours.cells(rmt[0], "qcom,client-id"), ours.cells(rmt[0], "qcom,vmid"))
+    show = lambda t: t and f"{t[0]:#x}+{t[1]:#x} no-map={t[2]} guard={t[3]} client={t[4]} vmid={t[5]}"
+    check(want is not None and got == want,
+          "rmtfs buffer where stock maps it, with guard pages, no-map, client id and modem vmid",
+          f"ours {show(got)}, want {show(want)}")
+
+    ramoops = [p for p in ours.find("ramoops") if p.startswith("/reserved-memory/") and ours.okay(p)]
+    sram = [p for p in ref.find("ramoops") if p.startswith("/reserved-memory/")]
+    regs = [ours.reg(p) for p in ramoops]
+    check(len(ramoops) == 1 and len(sram) == 1 and len(regs[0]) == 1 and regs[0] == ref.reg(sram[0]),
+          "ramoops region as stock",
+          f"ours {[[f'{b:#x}+{s:#x}' for b, s in r] for r in regs]}, "
+          f"stock {[[f'{b:#x}+{s:#x}' for b, s in ref.reg(p)] for p in sram]}")
+    if len(ramoops) == 1 and len(regs[0]) == 1:
+        z = {k: (ours.cells(ramoops[0], k) or [0])[0]
+             for k in ("record-size", "console-size", "ftrace-size", "pmsg-size")}
+        dump = regs[0][0][1] - z["console-size"] - z["ftrace-size"] - z["pmsg-size"]
+        n = dump // z["record-size"] if z["record-size"] and dump > 0 else 0
+        check(n >= 1, "ramoops zones fit its region, with room for crash records",
+              f"{n} crash records, " + ", ".join(f"{k} {v:#x}" for k, v in z.items()))
+
+    ufs = [p for p in ours.find("qcom,ufshc") if ours.enabled(p)]
+    check(len(ufs) == 1 and UFS_COMPAT in ours.compatible(ufs[0]),
+          f"UFS host enabled as {UFS_COMPAT}, which the HS-G3 cap keys on", f"{ufs}")
+
+    batt = ours.find("simple-battery")
+    fv = ours.cells(batt[0], "constant-charge-voltage-max-microvolt") if len(batt) == 1 else None
+    cc = ours.cells(batt[0], "constant-charge-current-max-microamp") if len(batt) == 1 else None
+    # 3.6 V is the PM8150B float-voltage minimum: below it the charger refuses to probe.
+    # Upper bound is the measured 70 % rest voltage (2026-12-04: 4009-4011 mV at 0 mA),
+    # floored to 10 mV: the backstop must never exceed what 70 % looks like.
+    check(fv is not None and 3600000 <= fv[0] <= 4000000,
+          "battery float voltage 3.60-4.00 V (charge-cap backstop)", f"{fv}")
+    check(cc is not None and cc[0] <= 1000000, "battery charge current at most 1 A", f"{cc}")
+
+    chg = ours.find("qcom,pm8150b-charger")
+    mb = ours.cells(chg[0], "monitored-battery") if len(chg) == 1 else None
+    check(len(chg) == 1 and mb is not None and ours.by_phandle(mb[0]) == (batt[0] if batt else None),
+          "PM8150B charger monitors the battery node", f"{chg} monitored-battery={mb}")
+
+    gauge = ours.find("ti,bq27411")
+    if len(gauge) == 1:
+        g, bus = gauge[0], gauge[0].rsplit("/", 1)[0]
+        check(ours.cells(g, "reg") == [0x55], "bq27411 gauge at 0x55", f"{g}")
+        check(ours.prop(g, "monitored-battery") is None,
+              "gauge without monitored-battery (its data memory is never written)")
+        check(ours.prop(bus, "dmas") is None, "gauge bus in FIFO mode (no dmas)", bus)
+    else:
+        check(False, "one bq27411 gauge node", f"{gauge}")
+
+    wifi = ours.find("qcom,wcn3990-wifi")
+    if len(wifi) == 1:
+        w = wifi[0]
+        mac = ours.prop(w, "local-mac-address")
+        check(mac is not None and len(mac) == 6 and any(mac),
+              "Wi-Fi has its MAC", mac.hex(":") if mac else "no local-mac-address")
+        supplies = ("vdd-0.8-cx-mx-supply", "vdd-1.8-xo-supply", "vdd-1.3-rfa-supply",
+                    "vdd-3.3-ch0-supply")
+        absent = [s for s in supplies if ours.prop(w, s) is None]
+        check(not absent, "Wi-Fi has its 4 supplies", f"missing {absent}" if absent else "")
+    else:
+        check(False, "one WCN3990 Wi-Fi node", f"{wifi}")
+
+    typec = ours.find("qcom,pm8150b-typec")
+    check(typec and not any(ours.enabled(p) for p in typec),
+          "Type-C port controller disabled (the charger keeps its probe-time input limit)", f"{typec}")
+
+    # Stock writes PON SOFT_RB_SPARE with these values (reason << 1, as qcom-pon does for pm8998-pon)
+    # and makes "reboot bootloader" a PMIC hard reset, so the bootloader reads the reason from there.
+    pon = [p for p in ours.find("qcom,pm8998-pon") if ours.enabled(p)]
+    modes = {k: ours.cells(pon[0], k) for k in PON_MODES} if len(pon) == 1 else None
+    check(modes == {k: [v] for k, v in PON_MODES.items()},
+          "PON reboot modes as stock writes them (bootloader 2, recovery 1)", f"{pon} {modes}")
+
+    # qcom_scm clears the boot firmware's download-mode cookie (probe, clean shutdown) only through
+    # qcom,dload-mode; without it a panic or watchdog bite ends in crashdump mode (seen 2026-12-05).
+    scm = [p for p in ours.find("qcom,scm") if ours.enabled(p)]
+    ent = ours.entries(scm[0], "qcom,dload-mode", 1) if len(scm) == 1 else []
+    tr = ours.reg(ent[0][0]) if len(ent) == 1 and ent[0][0] else []
+    addr = tr[0][0] + ent[0][1][0] if tr and len(ent[0][1]) == 1 else None
+    check(addr == DLOAD_COOKIE, f"SCM can clear the download-mode cookie (qcom,dload-mode -> {DLOAD_COOKIE:#x})",
+          f"{scm} {ent} -> {addr if addr is None else hex(addr)}")
+
+    for compat, what, live, found, root in needed_roots(ours):
+        n, bad = ours.unmet(root) if root else (1, [f"{len(live)} of {len(found)} {compat} nodes enabled"])
+        check(len(live) == 1 and not bad, f"{what} can probe: it and the {n - 1} nodes it needs enabled",
+              "; ".join(bad) or root)
+
+    # Presence and values: a deleted, repointed or changed property of any of those nodes.
+    want = [ln for ln in open(lock).read().splitlines() if ln and not ln.startswith("#")]
+    got = lock_lines(ours)
+    lost, new = [ln for ln in want if ln not in set(got)], [ln for ln in got if ln not in set(want)]
+    shown = [f"lost: {ln}" for ln in lost[:4]] + [f"new: {ln}" for ln in new[:4]]
+    more = len(lost) + len(new) - len(shown)
+    check(want and not lost and not new,
+          f"the needed devices and all they reach as needs.lock records them ({len(want)} properties)",
+          " | ".join(shown + ([f"{more} more"] if more else [])))
+
+    usb = [p for p in ours.find("snps,dwc3") if ours.enabled(p)]
+    check(len(usb) == 1 and ours.prop(usb[0], "dr_mode") == b"peripheral\0",
+          "USB controller in peripheral mode (the NCM gadget m1 reaches over the cable)", f"{usb}")
+
+
+# ---------------------------------------------------------------------------------- firmware
+FW_MODEM_DIR = "usr/lib/firmware/qcom/sm8150/oneplus7"
+FW_BOARD2 = "usr/lib/firmware/ath10k/WCN3990/hw1.0/board-2.bin"
+# modem.bNN on the phone's modem partition (2026-12-04): b00-b15, b17-b21, b23-b31.
+MODEM_SEGS = ["modem.b%02d" % i for i in list(range(16)) + list(range(17, 22)) + list(range(23, 32))]
+# bdwlan filenames there, minus the bdwlan. prefix and leading b; bdwlan.bin is the default.
+BOARD_SUFFIXES = ["04", "07", "09", "0a", "0b", "0d", "0e", "0f", "14", "15",
+                  "30", "31", "32", "33", "34", "35", "36", "37", "38", "3d", "3f",
+                  "44", "46", "48", "55", "71",
+                  "102", "104", "105", "106", "107", "108", "109"]
+BOARD_NAMES = {"bus=snoc,qmi-board-id=ff"} | \
+    {"bus=snoc,qmi-board-id=%x" % int(s, 16) for s in BOARD_SUFFIXES}
+
+
+def elf_span(path):
+    """(entry, lowest paddr, highest paddr+memsz) of the PT_LOAD segments of an ELF32-LE file,
+    None if it does not parse."""
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(52)
+            if len(hdr) != 52:
+                return None
+            e_type, e_machine, e_version, entry, phoff, _shoff, _flags, _ehsize, phsize, phnum, _, _, _ = \
+                struct.unpack("<HHIIIIIHHHHHH", hdr[16:52])
+            magic = hdr[:16]
+            if magic != b"\x7fELF\x01\x01\x01" + b"\0" * 9:
+                return None
+            lo, hi = None, 0
+            for i in range(phnum):
+                fh.seek(phoff + i * phsize)
+                p_type, _, _, p_paddr, _, p_memsz, _, _ = struct.unpack("<IIIIIIII", fh.read(32))
+                if p_type == 1 and p_memsz:
+                    lo = p_paddr if lo is None else min(lo, p_paddr)
+                    hi = max(hi, p_paddr + p_memsz)
+        return (entry, lo, hi) if lo is not None else None
+    except (OSError, struct.error):
+        return None
+
+
+def board2_names(data):
+    """Board names in a board-2.bin, or None if it does not parse."""
+    try:
+        magic = b"QCA-ATH10K-BOARD\0"
+        if not data.startswith(magic):
+            return None
+        names, off = [], (len(magic) + 3) & ~3
+        while off < len(data):
+            bid, blen = struct.unpack("<II", data[off:off + 8])
+            body = data[off + 8:off + 8 + blen]
+            if bid != 0 or len(body) != blen:
+                return None
+            off += 8 + ((blen + 3) & ~3)
+            sub, so = {}, 0
+            while so + 8 <= len(body):
+                sid, slen = struct.unpack("<II", body[so:so + 8])
+                if so + 8 + slen > len(body):
+                    return None
+                sub[sid] = body[so + 8:so + 8 + slen].split(b"\0")[0].decode()
+                so += 8 + ((slen + 3) & ~3)
+            if set(sub) != {0, 1}:
+                return None
+            names.append(sub[0])
+        return names
+    except (struct.error, UnicodeDecodeError):
+        return None
+
+
+def cmd_firmware(pack, dtb):
+    f, fw = Fdt(dtb), os.path.join(pack, FW_MODEM_DIR)
+    mdt, b2 = os.path.join(fw, "modem.mdt"), os.path.join(pack, FW_BOARD2)
+    have = sorted(n for n in os.listdir(fw)) if os.path.isdir(fw) else []
+    check(os.path.isfile(mdt), "modem image (modem.mdt) in the pack", mdt)
+    check([n for n in have if n.startswith("modem.b")] == MODEM_SEGS,
+          "every modem segment in the pack, no extras", f"{len(MODEM_SEGS)} segments")
+    check(os.path.isfile(os.path.join(fw, "wlanmdsp.mbn")), "WLAN firmware (wlanmdsp.mbn) in the pack")
+    check(os.path.isdir(os.path.join(fw, "modem_pr")), "modem configs (modem_pr) in the pack")
+    check(os.path.isfile(b2), "every board file (board-2.bin) in the pack", b2)
+
+    man, listed = {}, None
+    try:
+        with open(os.path.join(pack, "MANIFEST")) as fh:
+            for line in fh:
+                h, p = line.rstrip("\n").split("  ", 1)
+                man[p] = h
+        listed = True
+    except (OSError, ValueError):
+        listed = False
+    check(listed, "MANIFEST parses", os.path.join(pack, "MANIFEST"))
+    if listed:
+        import hashlib
+        bad, ondisk = [], set()
+        for root, _, files in os.walk(pack):
+            ondisk |= {os.path.relpath(os.path.join(root, x), pack) for x in files}
+        for p, h in man.items():
+            fp = os.path.join(pack, p)
+            try:
+                with open(fp, "rb") as fh:
+                    digest = hashlib.sha256(fh.read()).hexdigest()
+                if digest != h:
+                    bad.append(f"{p} hash differs")
+            except OSError:
+                bad.append(f"{p} missing")
+        extra = sorted(ondisk - set(man) - {"MANIFEST"})
+        check(not bad and not extra, "pack matches its MANIFEST",
+              "; ".join(bad + [f"unlisted {x}" for x in extra]) or f"{len(man)} files")
+
+    span = elf_span(mdt)
+    check(span is not None, "modem.mdt parses as ELF32-LE", mdt)
+    if span is not None:
+        entry, lo, hi = span
+        holds = [(n, b, s) for n, b, s, _ in f.regions() if b <= entry < b + s]
+        check(len(holds) == 1, "one reserved region holds the modem entry point",
+              f"entry {entry:#x}: {holds}")
+        if len(holds) == 1:
+            n, b, s = holds[0]
+            check(b <= lo and hi <= b + s, "modem image fits its reserved region",
+                  f"span {lo:#x}-{hi:#x} in {n} {b:#x}+{s:#x}")
+
+    try:
+        with open(b2, "rb") as fh:
+            names = board2_names(fh.read())
+    except OSError:
+        names = None
+    check(names is not None and len(names) == 34 and set(names) == BOARD_NAMES,
+          "board-2.bin parses with every board id", f"{len(names) if names else 0} boards")
+
+
+def main():
+    cmds = {"config": (cmd_config, 3), "tree": (cmd_tree, 3), "dtb": (cmd_dtb, 3), "lock": (cmd_lock, 1),
+            "firmware": (cmd_firmware, 2)}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds or len(sys.argv) != cmds[sys.argv[1]][1] + 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    cmds[sys.argv[1]][0](*sys.argv[2:])
+    if sys.argv[1] == "lock":
+        return 0
+    print(f"kcheck {sys.argv[1]}: {'FAILED, ' + str(FAILS) + ' check(s)' if FAILS else 'all ok'}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

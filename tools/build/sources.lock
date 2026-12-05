@@ -1,0 +1,12 @@
+# Pinned sources, fetched by fetch-sources.sh, which refuses any commit mismatch.
+# Pinned by git commit: the commit hash covers the whole tree (GitLab tarball hashes can drift).
+KERNEL_URL=https://gitlab.com/sm8150-mainline/linux.git
+KERNEL_TAG=v6.17.0-sm8150
+KERNEL_COMMIT=379d8fe35c7ca685a650bd82fd023af0ea3f0de0
+UBOOT_URL=https://github.com/u-boot/u-boot.git
+UBOOT_COMMIT=62c9805d8d57cad407f0295879cc9a6182da464a
+# Reference only: patches and notes are read and applied by us, nothing of theirs is executed.
+NURA_URL=https://github.com/emilyastranova/guacamole_nura.git
+NURA_COMMIT=5b2241bb5c1bd0af2ce455a4efdabd7e8a5d9e24
+KIT_URL=https://github.com/jboptical/guacamole-linux-kit.git
+KIT_COMMIT=677763d1d856bcd1f497481a9428c79bb2aa1790

@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# twin: boot the op7p Debian 13 rootfs as a Docker systemd PID 1 twin on m1 (arm64).
+#
+# Usage:
+#   twin import [ID]        import rootfs.tar.zst as docker image op7p-twin:<ID> (+ :latest)
+#   twin up                 create + start the op7p-twin systemd container
+#   twin down               remove the container (keeps volume)
+#   twin reset [--wipe-volume]
+#                           remove container; optionally delete the volume too
+#   twin exec CMD...        run CMD inside the twin (no tty)
+#   twin shell              open an interactive login shell in the twin
+#   twin status             show container + systemd state
+#   twin forward            ssh-forward twin ports to this host (foreground)
+#   twin verify             assert the twin is healthy (7 checks)
+#   twin sites              check all 6 sites + panel + op7p doctor + container health (9 checks)
+set -euo pipefail
+
+PROG="twin"
+CONTAINER="op7p-twin"
+IMAGE="op7p-twin:latest"
+VOLUME="op7p-twin-containers"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+OUT="${OP7P_OUT:-$HOME/op7p-build/out}"
+ROOTFS_DIR="$OUT/rootfs"
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+usage: twin <command> [args]
+
+commands:
+  import [ID]         import rootfs.tar.zst (latest 16-hex ID or given ID) as op7p-twin:<ID> + :latest
+  up                  create and boot the op7p-twin systemd container
+  down                remove the container (keeps volume)
+  reset [--wipe-volume]
+                      remove container; with --wipe-volume also delete the volume
+  exec CMD...         run CMD inside the twin (docker exec -i)
+  shell               open interactive login shell (docker exec -it bash -l)
+  status              show container running state + systemd state + failed units
+  forward             ssh -N port-forwards from twin (2222) to localhost
+  verify              run 7 health checks (PID 1, failed units, phone units, DNS, SSH, fs, tokens)
+  sites               check all 6 sites + panel + op7p doctor + container health inside the twin (9 checks)
+EOF
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
+}
+
+# Print newest 16-hex dir under $ROOTFS_DIR, or empty if none.
+latest_id() {
+  [ -d "$ROOTFS_DIR" ] || return 0
+  ls -t "$ROOTFS_DIR" 2>/dev/null | grep -E '^[0-9a-f]{16}$' | head -1 || true
+}
+
+# Echo "shasum -a 256" on macOS, "sha256sum" elsewhere (must exist).
+sha_tool() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    command -v shasum >/dev/null 2>&1 || die "shasum not found"
+    echo "shasum -a 256"
+  else
+    command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
+    echo "sha256sum"
+  fi
+}
+
+container_exists() {
+  docker container inspect "$CONTAINER" >/dev/null 2>&1
+}
+
+container_running() {
+  [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo false)" = "true" ]
+}
+
+require_running() {
+  container_running || die "container '$CONTAINER' is not running (run: twin up)"
+}
+
+cmd_import() {
+  need_docker
+  command -v zstd >/dev/null 2>&1 || die "zstd not found in PATH"
+  local id="${1:-}"
+  if [ -z "$id" ]; then
+    id="$(latest_id)"
+    [ -n "$id" ] || die "no 16-hex rootfs dir in $ROOTFS_DIR"
+  fi
+  [[ "$id" =~ ^[0-9a-f]{16}$ ]] || die "bad ID '$id' (expected 16 lowercase hex chars)"
+  local dir="$ROOTFS_DIR/$id"
+  local tar="$dir/rootfs.tar.zst"
+  local manifest="$dir/MANIFEST"
+  [ -d "$dir" ] || die "rootfs dir not found: $dir"
+  [ -f "$tar" ] || die "rootfs tarball not found: $tar"
+  [ -f "$manifest" ] || die "MANIFEST not found: $manifest"
+
+  # Expected sha256 for rootfs.tar.zst from MANIFEST.
+  local expected=""
+  if grep -q "rootfs.tar.zst" "$manifest" 2>/dev/null; then
+    expected="$(grep "rootfs.tar.zst" "$manifest" | awk '{print $1}' | head -1)"
+  else
+    expected="$(awk 'NF{print $1; exit}' "$manifest")"
+  fi
+  [ -n "$expected" ] || die "could not read expected sha256 from $manifest"
+
+  echo "verifying $tar ..."
+  local actual=""
+  # shellcheck disable=SC2086
+  if [ "$(uname -s)" = "Darwin" ]; then
+    actual="$(shasum -a 256 "$tar" | awk '{print $1}')"
+  else
+    actual="$(sha256sum "$tar" | awk '{print $1}')"
+  fi
+  [ -n "$actual" ] || die "could not compute sha256 of $tar"
+  if [ "$actual" != "$expected" ]; then
+    die "sha256 mismatch for $tar (expected $expected, got $actual)"
+  fi
+  echo "sha256 OK: $actual"
+
+  echo "importing op7p-twin:$id ..."
+  zstd -dc "$tar" | docker import --change 'CMD ["/sbin/init"]' --change 'STOPSIGNAL SIGRTMIN+3' - "op7p-twin:${id}-base"
+  docker build -q -t "op7p-twin:$id" - <<EOF
+FROM op7p-twin:${id}-base
+RUN : > /etc/fstab && \
+    ln -sf /dev/null /etc/systemd/system/systemd-resolved.service && \
+    ln -sf /dev/null /etc/systemd/system/systemd-remount-fs.service && \
+    ln -sf /dev/null /etc/systemd/system/systemd-networkd-wait-online.service && \
+    ln -sf /dev/null /etc/systemd/system/cloudflared.service
+CMD ["/sbin/init"]
+STOPSIGNAL SIGRTMIN+3
+EOF
+  docker tag "op7p-twin:$id" op7p-twin:latest
+  echo "imported op7p-twin:$id (tagged op7p-twin:latest)"
+}
+
+cmd_up() {
+  need_docker
+  if container_running; then
+    echo "$CONTAINER is already running"
+    cmd_status || true
+    exit 0
+  fi
+  if container_exists; then
+    echo "removing stopped container $CONTAINER ..."
+    docker rm "$CONTAINER" >/dev/null
+  fi
+  if ! docker volume inspect "$VOLUME" >/dev/null 2>&1; then
+    echo "creating volume $VOLUME ..."
+    docker volume create "$VOLUME" >/dev/null
+  fi
+  echo "starting $CONTAINER ..."
+  docker run -d --name op7p-twin --privileged --cgroupns=private --hostname rop7p --tmpfs /run:rw,nosuid,nodev,mode=755 --tmpfs /run/lock --tmpfs /tmp -v op7p-twin-containers:/var/lib/containers -v "$REPO":/repo:ro -p 127.0.0.1:2222:22 op7p-twin:latest
+
+  echo "waiting for systemd (up to 45s) ..."
+  local i state
+  for ((i = 0; i < 45; i++)); do
+    state="$(docker exec "$CONTAINER" systemctl is-system-running 2>/dev/null || true)"
+    # trim whitespace/newlines
+    state="$(printf '%s' "$state" | tr -d '[:space:]')"
+    if [ "$state" = "running" ] || [ "$state" = "degraded" ]; then
+      echo "systemd is $state"
+      break
+    fi
+    sleep 1
+    if [ "$i" -eq 44 ]; then
+      die "timed out waiting for systemd (last state: ${state:-unknown})"
+    fi
+  done
+
+  # Phone/host-only services must not fight Docker: mask them (never fail the boot).
+  docker exec "$CONTAINER" systemctl mask --now systemd-resolved cloudflared 2>/dev/null || true
+  # Docker bind-mounts /etc/resolv.conf, so systemd-resolved may report failed; clear it.
+  if [ "$(docker exec "$CONTAINER" systemctl is-failed systemd-resolved 2>/dev/null || true)" = "failed" ]; then
+    docker exec "$CONTAINER" systemctl reset-failed || true
+  fi
+
+  # Cloudflare token must never exist in the twin.
+  if docker exec "$CONTAINER" test -e /etc/cloudflared/token || docker exec "$CONTAINER" test -e /root/.cloudflared-token; then
+    die "refusing to boot with cloudflared token present in twin (/etc/cloudflared/token or /root/.cloudflared-token exists)"
+  fi
+  echo "$CONTAINER is up"
+}
+
+cmd_down() {
+  need_docker
+  docker rm -f op7p-twin
+}
+
+cmd_reset() {
+  need_docker
+  local wipe=0
+  for arg in "$@"; do
+    case "$arg" in
+      --wipe-volume) wipe=1 ;;
+      *) die "usage: twin reset [--wipe-volume]" ;;
+    esac
+  done
+  docker rm -f op7p-twin 2>/dev/null || true
+  if [ "$wipe" = "1" ]; then
+    docker volume rm -f op7p-twin-containers
+  fi
+}
+
+cmd_exec() {
+  need_docker
+  [ "$#" -gt 0 ] || die "usage: twin exec CMD..."
+  require_running
+  docker exec -i op7p-twin "$@"
+}
+
+cmd_shell() {
+  need_docker
+  require_running
+  docker exec -it op7p-twin bash -l
+}
+
+cmd_status() {
+  need_docker
+  container_exists || die "container '$CONTAINER' does not exist (run: twin up)"
+  echo "container: $(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo unknown)"
+  echo "system: $(docker exec "$CONTAINER" systemctl is-system-running 2>/dev/null || echo unknown)"
+  echo "failed units:"
+  docker exec "$CONTAINER" systemctl --failed --no-legend 2>/dev/null || true
+}
+
+ssh_key_args() {
+  if [ -n "${TWIN_SSH_KEY:-}" ]; then
+    printf '%s\n' -i "$TWIN_SSH_KEY"
+  elif [ -f "$HOME/.ssh/id_agy_mesh" ]; then
+    printf '%s\n' -i "$HOME/.ssh/id_agy_mesh"
+  fi
+}
+
+cmd_forward() {
+  local key_args=()
+  while IFS= read -r line; do [ -n "$line" ] && key_args+=("$line"); done < <(ssh_key_args)
+  ssh "${key_args[@]}" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -N -L 127.0.0.1:8089:127.0.0.1:8089 -L 127.0.0.1:8090:127.0.0.1:8090 -L 127.0.0.1:8091:127.0.0.1:8091 -L 127.0.0.1:2370:127.0.0.1:2370 -L 127.0.0.1:3232:127.0.0.1:3232 -L 127.0.0.1:8787:127.0.0.1:8787 -L 127.0.0.1:8099:127.0.0.1:8099 root@127.0.0.1
+}
+
+cmd_verify() {
+  need_docker
+  require_running
+  local fail=0
+
+  # 1. PID 1 comm is systemd.
+  local comm
+  comm="$(docker exec "$CONTAINER" cat /proc/1/comm 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ "$comm" = "systemd" ]; then
+    echo "1. PID 1 comm: PASS (systemd)"
+  else
+    echo "1. PID 1 comm: FAIL (got '${comm:-unknown}', want 'systemd')"
+    fail=1
+  fi
+
+  # 2. 0 failed units.
+  local failed
+  failed="$(docker exec "$CONTAINER" systemctl --failed --no-legend 2>/dev/null || true)"
+  if [ -z "$(printf '%s' "$failed" | tr -d '[:space:]')" ]; then
+    echo "2. failed units: PASS (0)"
+  else
+    echo "2. failed units: FAIL"
+    printf '%s\n' "$failed"
+    fail=1
+  fi
+
+  # 3. Phone-only units must be inactive / condition-skipped (i.e. never active).
+  local units="rmtfs tqftpserv qrtr-ns iwd usb-gadget boot-ok.timer remoteproc-stop"
+  local u st bad3=0
+  for u in $units; do
+    st="$(docker exec "$CONTAINER" systemctl is-active "$u" 2>/dev/null || true)"
+    st="$(printf '%s' "$st" | tr -d '[:space:]')"
+    if [ "$st" = "active" ]; then
+      echo "3. phone-only unit $u: FAIL (active, want inactive)"
+      bad3=1
+    fi
+  done
+  if [ "$bad3" = "0" ]; then
+    echo "3. phone-only units: PASS (all inactive)"
+  else
+    fail=1
+  fi
+
+  # 4. DNS resolves deb.debian.org inside twin.
+  if docker exec "$CONTAINER" getent hosts deb.debian.org >/dev/null 2>&1; then
+    echo "4. DNS deb.debian.org: PASS"
+  else
+    echo "4. DNS deb.debian.org: FAIL (getent hosts deb.debian.org failed)"
+    fail=1
+  fi
+
+  # 5. SSH on 127.0.0.1:2222 works.
+  local key_args=()
+  while IFS= read -r line; do [ -n "$line" ] && key_args+=("$line"); done < <(ssh_key_args)
+  if ssh "${key_args[@]}" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 root@127.0.0.1 true >/dev/null 2>&1; then
+    echo "5. SSH 127.0.0.1:2222: PASS"
+  else
+    echo "5. SSH 127.0.0.1:2222: FAIL"
+    fail=1
+  fi
+
+  # 6. /var/lib/containers filesystem type is not overlay.
+  local fstype
+  fstype="$(docker exec "$CONTAINER" stat -f -c %T /var/lib/containers 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ -z "$fstype" ]; then
+    echo "6. /var/lib/containers fs: FAIL (could not determine type)"
+    fail=1
+  elif [ "$fstype" = "overlay" ] || [ "$fstype" = "overlayfs" ]; then
+    echo "6. /var/lib/containers fs: FAIL (type is $fstype, must not be overlay)"
+    fail=1
+  else
+    echo "6. /var/lib/containers fs: PASS ($fstype)"
+  fi
+
+  # 7. Neither cloudflared token exists.
+  local tok_bad=0
+  if docker exec "$CONTAINER" test -e /root/.cloudflared-token 2>/dev/null; then
+    echo "7. /root/.cloudflared-token exists: FAIL"
+    tok_bad=1
+  fi
+  if docker exec "$CONTAINER" test -e /etc/cloudflared/token 2>/dev/null; then
+    echo "7. /etc/cloudflared/token exists: FAIL"
+    tok_bad=1
+  fi
+  if [ "$tok_bad" = "0" ]; then
+    echo "7. cloudflared tokens absent: PASS"
+  else
+    fail=1
+  fi
+
+  if [ "$fail" -ne 0 ]; then
+    die "verify FAILED"
+  fi
+  echo "verify: all 7 checks passed"
+}
+
+# Probe an HTTP URL inside the twin; prints the HTTP code (000 on failure).
+_probe_http() {
+  local url="$1" code
+  code="$(docker exec "$CONTAINER" curl -s -o /dev/null -m 5 -w '%{http_code}' "$url" 2>/dev/null || true)"
+  code="$(printf '%s' "$code" | tr -d '[:space:]' || true)"
+  printf '%s' "${code:-000}"
+}
+
+cmd_sites() {
+  need_docker
+  require_running
+  local fail=0 code
+
+  code="$(_probe_http http://127.0.0.1:2370/api/v1/status)"
+  if [ "$code" = "200" ]; then
+    echo "1. rstream (:2370 /api/v1/status): PASS (HTTP 200)"
+  else
+    echo "1. rstream (:2370 /api/v1/status): FAIL (HTTP $code, want 200)"
+    fail=1
+  fi
+
+  code="$(_probe_http http://127.0.0.1:3232/health)"
+  if [ "$code" = "200" ]; then
+    echo "2. rmeta (:3232 /health): PASS (HTTP 200)"
+  else
+    echo "2. rmeta (:3232 /health): FAIL (HTTP $code, want 200)"
+    fail=1
+  fi
+
+  code="$(_probe_http http://127.0.0.1:8787/healthz)"
+  if [ "$code" = "200" ]; then
+    echo "3. rwatch (:8787 /healthz): PASS (HTTP 200)"
+  else
+    echo "3. rwatch (:8787 /healthz): FAIL (HTTP $code, want 200)"
+    fail=1
+  fi
+
+  code="$(_probe_http http://127.0.0.1:8090/)"
+  case "$code" in
+    000|502|503|504)
+      echo "4. example.com (:8090 /): FAIL (HTTP $code)"
+      fail=1
+      ;;
+    *)
+      echo "4. example.com (:8090 /): PASS (HTTP $code)"
+      ;;
+  esac
+
+  code="$(_probe_http http://127.0.0.1:8091/)"
+  case "$code" in
+    000|502|503|504)
+      echo "5. koi (:8091 /): FAIL (HTTP $code)"
+      fail=1
+      ;;
+    *)
+      echo "5. koi (:8091 /): PASS (HTTP $code)"
+      ;;
+  esac
+
+  code="$(_probe_http http://127.0.0.1:8089/)"
+  case "$code" in
+    000|502|503|504)
+      echo "6. hermes-auth (:8089 /): FAIL (HTTP $code)"
+      fail=1
+      ;;
+    *)
+      echo "6. hermes-auth (:8089 /): PASS (HTTP $code)"
+      ;;
+  esac
+
+  code="$(_probe_http http://127.0.0.1:8099/api/ping)"
+  if [ "$code" = "200" ]; then
+    echo "7. panel (:8099 /api/ping): PASS (HTTP 200)"
+  else
+    echo "7. panel (:8099 /api/ping): FAIL (HTTP $code, want 200)"
+    fail=1
+  fi
+
+  local doctor_out
+  if doctor_out="$(docker exec "$CONTAINER" op7p doctor 2>&1)"; then
+    echo "8. op7p doctor: PASS (exit 0)"
+  else
+    echo "8. op7p doctor: FAIL (exit non-zero)"
+    printf '%s\n' "$doctor_out"
+    fail=1
+  fi
+
+  local containers="aiostreams aiometadata crosswatch"
+  local ps_names
+  ps_names="$(docker exec "$CONTAINER" podman ps --format '{{.Names}}' 2>/dev/null || true)"
+  if printf '%s\n' "$ps_names" | grep -qx 'music-assistant'; then
+    containers="$containers music-assistant"
+  fi
+  local c status statuses="" bad9=0
+  for c in $containers; do
+    status="$(docker exec "$CONTAINER" podman inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null | tr -d '[:space:]' || true)"
+    [ -n "$status" ] || status="unknown"
+    statuses="${statuses}${statuses:+ }$c=$status"
+    if [ "$status" != "healthy" ]; then
+      bad9=1
+    fi
+  done
+  if [ "$bad9" = "0" ]; then
+    echo "9. podman container health: PASS ($statuses)"
+  else
+    echo "9. podman container health: FAIL ($statuses)"
+    fail=1
+  fi
+
+  if [ "$fail" -ne 0 ]; then
+    die "sites FAILED"
+  fi
+  echo "sites: all 9 checks passed"
+}
+
+[ "$#" -ge 1 ] || { usage >&2; exit 1; }
+sub="$1"; shift
+case "$sub" in
+  import) cmd_import "$@" ;;
+  up) [ "$#" -eq 0 ] || { die "usage: twin up"; }; cmd_up ;;
+  down) [ "$#" -eq 0 ] || { die "usage: twin down"; }; cmd_down ;;
+  reset) cmd_reset "$@" ;;
+  exec) cmd_exec "$@" ;;
+  shell) [ "$#" -eq 0 ] || { die "usage: twin shell"; }; cmd_shell ;;
+  status) [ "$#" -eq 0 ] || { die "usage: twin status"; }; cmd_status ;;
+  forward) [ "$#" -eq 0 ] || { die "usage: twin forward"; }; cmd_forward ;;
+  verify) [ "$#" -eq 0 ] || { die "usage: twin verify"; }; cmd_verify ;;
+  sites) [ "$#" -eq 0 ] || { die "usage: twin sites"; }; cmd_sites ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) usage >&2; die "unknown subcommand '$sub'" ;;
+esac

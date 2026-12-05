@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# p: run a bash script as root inside the phone's Kali chroot; the script comes on stdin.
+#   tools/p < script.sh      tools/p <<'EOF' ... EOF      tools/p -c 'cmd args'      tools/p --which
+# Path, first that works: adb over USB from this Mac -> ssh rop7p (tailnet) -> ssh m2, then rop7p.
+# Force one with OP7P_VIA=adb|ssh|m2. stdout/stderr stay separate and binary-safe; the exit code is the script's.
+# Scripts go on stdin, never in argv: ctl.sh uses pkill -f, which would match a command line.
+set -uo pipefail
+SERIAL=${OP7P_SERIAL:?Set OP7P_SERIAL}
+CHROOT=/data/local/nhsystem/kali-arm64
+ENVP='PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8'
+with_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+
+# The probes read /dev/null: adb shell and ssh both consume stdin, which holds the script.
+adb_ok() {
+  command -v adb >/dev/null || return 1
+  [ "$(adb -s "$SERIAL" get-state 2>/dev/null)" = device ] || return 1
+  [ "$(with_timeout 8 adb -s "$SERIAL" shell 'su -c "id -u"' </dev/null 2>/dev/null | tr -d '\r')" = 0 ]
+}
+ssh_ok() { with_timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=5 rop7p true </dev/null 2>/dev/null; }
+
+via=${OP7P_VIA:-}
+if [ -z "$via" ]; then
+  if adb_ok; then via=adb; elif ssh_ok; then via=ssh; else via=m2; fi
+fi
+
+case "${1:-}" in
+  --which) echo "$via"; exit 0 ;;
+  -c) shift; exec 0<<<"$*" ;;
+esac
+
+case "$via" in
+  adb) exec adb -s "$SERIAL" shell "su -c 'chroot $CHROOT /usr/bin/env -i $ENVP /bin/bash -s'" ;;
+  ssh) exec ssh -o BatchMode=yes -o ConnectTimeout=10 rop7p 'bash -s' ;;
+  m2)  exec ssh -o BatchMode=yes -o ConnectTimeout=10 m2 'ssh -o BatchMode=yes -o ConnectTimeout=10 rop7p bash -s' ;;
+  *)   echo "p: unknown OP7P_VIA=$via" >&2; exit 2 ;;
+esac

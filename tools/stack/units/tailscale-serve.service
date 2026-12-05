@@ -1,0 +1,15 @@
+[Unit]
+Description=Expose op7p Panel over Tailscale Serve
+After=network-online.target tailscaled.service op7p-panel.service
+Wants=network-online.target tailscaled.service
+ConditionFirmware=device-tree-compatible(oneplus,guacamole)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do /usr/bin/tailscale status >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStart=/usr/bin/tailscale serve --bg http://127.0.0.1:8099
+ExecStartPost=-/bin/sh -c 'systemctl cat music-assistant.service >/dev/null 2>&1 && /usr/bin/tailscale serve --bg --https=8443 http://127.0.0.1:8095 || true'
+
+[Install]
+WantedBy=multi-user.target

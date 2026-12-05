@@ -1,0 +1,16 @@
+// op7p M8: daily unattended-upgrades covering Debian security + cloudflared + tailscale.
+// Driven by op7p-daily-update.timer (04:00 America/Chicago) right after a btrfs snapshot,
+// so apt-daily-upgrade does not race with op7p-snapshot or skip the dashboard log.
+Unattended-Upgrade::Origins-Pattern {
+    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+    "origin=cloudflared,label=cloudflared";
+    "origin=Tailscale,label=Tailscale";
+};
+
+Unattended-Upgrade::AutoFixInterruptedDpkg "true";
+Unattended-Upgrade::MinimalSteps "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";
+
+APT::Periodic::Update-Package-Lists "0";
+APT::Periodic::Unattended-Upgrade "0";

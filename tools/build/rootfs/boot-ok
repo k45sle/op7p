@@ -1,0 +1,31 @@
+#!/bin/sh
+# boot-ok: tell U-Boot this boot worked by zeroing its bootcount file, run by boot-ok.timer
+# 2 min after boot. U-Boot (BOOTCOUNT_FS) bumps /boot/failures every boot and takes the
+# rescue entry once it passes bootlimit (3), so a boot that never gets here counts.
+# Record (drivers/bootcount/bootcount_fs.c): magic 0xbd, version 1, count 0,
+# upgrade_available 1 (0 would stop U-Boot counting for good).
+# Healthy = sshd up (the remote way in); M8 adds the stack health checks.
+set -eu
+# sshd gets 5 more minutes (slow first boot); a boot that never gets there keeps its count.
+i=0
+until systemctl is-active --quiet ssh; do
+  i=$((i + 1)); [ "$i" -le 30 ] || { echo "boot-ok: sshd not active after 5 min, bootcount left as is" >&2; exit 1; }
+  sleep 10
+done
+# M6+: when the op7p stack is installed, also check postgresql (up to 60s).
+# Warn-only: an app-level Postgres failure must not trip U-Boot rescue when
+# sshd is reachable for remote repair; sshd above remains the hard gate.
+if [ -x /usr/local/bin/op7p ]; then
+  j=0
+  until systemctl is-active --quiet 'postgresql@18-main'; do
+    j=$((j + 1)); [ "$j" -le 6 ] || { echo "boot-ok: warning: postgresql@18-main not active after 60s, resetting bootcount anyway (sshd is up)" >&2; break; }
+    sleep 10
+  done
+fi
+printf '\275\001\000\001' > /boot/failures
+sync /boot/failures
+# M7+: once running on btrfs userdata, mark active slot _a successful so ABL never decrements retries.
+if [ "$(findmnt -no FSTYPE / 2>/dev/null || true)" = "btrfs" ] && command -v qbootctl >/dev/null 2>&1; then
+  qbootctl -m 0 >/dev/null 2>&1 || echo "boot-ok: warning: qbootctl -m 0 failed" >&2
+fi
+echo "boot-ok: bootcount reset"

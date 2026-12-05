@@ -1,0 +1,77 @@
+From a0e850112a6452f009edd6842cb607028783efa8 Mon Sep 17 00:00:00 2001
+From: op7p <op7p@localhost>
+Date: Sat, 5 Dec 2026 00:14:02 +0000
+Subject: [PATCH 08/14] power: supply: qcom_smbx: accept a continuous 5 V to 12
+ V input on SMB5
+
+op7p: applied from 0020-power-supply-qcom-smbx-continuous-5v-to-12v-input-window.patch
+---
+ drivers/power/supply/qcom_smbx.c | 34 ++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index b5db39b16..b855e7f48 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -136,6 +136,17 @@ enum smb_generation {
+ #define USBIN_LV_COLLAPSE_RESPONSE_BIT			BIT(0)
+ 
+ // FIXME: drop these and their programming, no need to set min to 4.3v
++/*
++ * Input voltage window override. The static window (USBIN_ADAPTER_ALLOW_CFG,
++ * 0x360) is "5 V or 9 V to 12 V" on PM8150B; it treats the ramp between 5 V
++ * and 9 V as invalid input, so a USB-PD source stepping up to 9 V drops VBUS
++ * valid, the Type-C port detaches and the contract restarts forever. The
++ * stock driver programs this override with the requested PD voltage
++ * (FORCE_5V/9V/12V) or CONTINUOUS for a range before the request.
++ */
++#define USBIN_ADAPTER_ALLOW_OVERRIDE			0x344
++#define USBIN_ADAPTER_ALLOW_OVERRIDE_MASK		GENMASK(3, 0)
++#define USBIN_ADAPTER_ALLOW_CONTINUOUS			BIT(3)
+ #define USBIN_5V_AICL_THRESHOLD_CFG			0x381
+ #define USBIN_5V_AICL_THRESHOLD_CFG_MASK		GENMASK(2, 0)
+ 
+@@ -742,10 +753,31 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void smb5_allow_continuous_input(struct smb_chip *chip, const char *when)
++{
++	unsigned int val = 0;
++	int rc;
++
++	if (chip->gen != SMB5)
++		return;
++
++	rc = regmap_update_bits(chip->regmap,
++				chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE,
++				USBIN_ADAPTER_ALLOW_OVERRIDE_MASK,
++				USBIN_ADAPTER_ALLOW_CONTINUOUS);
++	if (!rc)
++		rc = regmap_read(chip->regmap,
++				 chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE, &val);
++	dev_info(chip->dev, "input window override (%s): rc=%d readback=0x%02x\n",
++		 when, rc, val);
++}
++
+ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
+ {
+ 	struct smb_chip *chip = data;
+ 
++	/* The PMIC firmware may reset the override on a cable event. */
++	smb5_allow_continuous_input(chip, "plug");
+ 	power_supply_changed(chip->chg_psy);
+ 
+ 	schedule_delayed_work(&chip->status_change_work,
+@@ -1219,6 +1251,8 @@ static int smb_probe(struct platform_device *pdev)
+ 					     "Couldn't set vbat max\n");
+ 	}
+ 
++	smb5_allow_continuous_input(chip, "init");
++
+ 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
+ 	if (rc < 0)
+ 		return rc;
+-- 
+2.47.3
+

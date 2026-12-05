@@ -1,0 +1,15 @@
+[Unit]
+Description=op7p Stack Control Panel (:8099)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/op7p/panel/server.py
+Environment=PANEL_PORT=8099
+Environment=OP7P_BIN=/usr/local/bin/op7p
+Environment=PANEL_STATE_DIR=/var/lib/op7p/panel
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

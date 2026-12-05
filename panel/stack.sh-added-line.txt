@@ -1,0 +1,1 @@
+chroot /data/local/nhsystem/kali-arm64 /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /bin/bash /root/stack/ts-panel.sh start >/data/local/nhsystem/kali-arm64/root/stack/ts-panel-boot.log 2>&1

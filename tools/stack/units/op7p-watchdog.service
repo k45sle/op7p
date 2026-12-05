@@ -1,0 +1,7 @@
+[Unit]
+Description=op7p stack health watchdog and alert check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/op7p-watchdog

@@ -1,0 +1,35 @@
+From c23ebaa703fd0dad1b8e6a3d4945f46ee6cabad8 Mon Sep 17 00:00:00 2001
+From: op7p <op7p@localhost>
+Date: Sat, 5 Dec 2026 00:14:02 +0000
+Subject: [PATCH 12/14] usb: typec: qcom-pmic-typec: exit the sink state on CC
+ only
+
+op7p: applied from 0024-usb-typec-qcom-pmic-typec-exit-the-sink-state-on-cc-only.patch
+---
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index 3efb16db2..e4ce8e17d 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -702,7 +702,15 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
+ 		goto done;
+ 
+ 	/* Set CC threshold to 1.6 Volts | tPDdebounce = 10-20ms */
+-	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC;
++	/*
++	 * Leave the sink state on CC alone. Otherwise the hardware state
++	 * machine exits Attached.SNK as soon as VBUS leaves its 5 V window,
++	 * which it does during a USB-PD voltage step and a hard reset; the
++	 * port reports a detach mid-transition and the contract never
++	 * completes. The stock driver sets the same bit around PD resets.
++	 */
++	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC |
++	       EXIT_SNK_BASED_ON_CC;
+ 	ret = regmap_update_bits(pmic_typec_port->regmap,
+ 				 pmic_typec_port->base + TYPEC_EXIT_STATE_CFG_REG,
+ 				 mask, mask);
+-- 
+2.47.3
+

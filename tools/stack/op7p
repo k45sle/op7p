@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# op7p - manage the Debian 13 op7p media stack via systemctl + Podman quadlets.
+#
+# Installed to /usr/local/bin/op7p.
+#
+# Usage:
+#   op7p <svc> <start|stop|restart|status>   svc = db|aiostreams|meta|cw|hermes|koi|nginx|tunnel|ma|panel|all
+#   op7p update
+#   op7p update-cloudflared
+#   op7p daily-update
+#   op7p doctor
+#   op7p rollback
+#   op7p backup
+#   op7p restore-test
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+is_twin() { systemd-detect-virt -c >/dev/null 2>&1; }
+
+check() { # prints "<svc> up|down <detail>" (format matches panel-orig/ctl.sh)
+  local s=$1 c
+  case $s in
+    db)
+      local pg=down rd=down
+      pg_isready -q -h 127.0.0.1 -p 5432 2>/dev/null && pg=up
+      [ "$(redis-cli -h 127.0.0.1 ping 2>/dev/null)" = PONG ] && rd=up
+      [ "$pg" = up ] && [ "$rd" = up ] && echo "db up postgres+redis ok" || echo "db down postgres=$pg redis=$rd" ;;
+    aiostreams)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:2370/api/v1/status 2>/dev/null || true)
+      c=${c:-000}
+      [ "$c" = 200 ] && echo "aiostreams up :2370 HTTP $c" || echo "aiostreams down :2370 HTTP $c" ;;
+    meta)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:3232/health 2>/dev/null || true)
+      c=${c:-000}
+      [ "$c" = 200 ] && echo "meta up :3232/health $c" || echo "meta down :3232/health $c" ;;
+    cw)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8787/healthz 2>/dev/null || true)
+      c=${c:-000}
+      [ "$c" = 200 ] && echo "cw up :8787/healthz $c" || echo "cw down :8787/healthz $c" ;;
+    hermes)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8089/ 2>/dev/null || true)
+      c=${c:-000}
+      if systemctl is-active -q nginx && [ "$c" != 000 ] && [ "$c" != 502 ] && [ "$c" != 503 ] && [ "$c" != 504 ]; then
+        echo "hermes up :8089 hermes-auth HTTP $c"
+      else
+        echo "hermes down :8089 hermes-auth HTTP $c"
+      fi ;;
+    koi)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8091/ 2>/dev/null || true)
+      c=${c:-000}
+      if systemctl is-active -q nginx && [ "$c" != 000 ] && [ "$c" != 502 ] && [ "$c" != 503 ] && [ "$c" != 504 ]; then
+        echo "koi up :8091 HTTP $c"
+      else
+        echo "koi down :8091 HTTP $c"
+      fi ;;
+    nginx)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8090/ 2>/dev/null || true)
+      c=${c:-000}
+      if systemctl is-active -q nginx && [ "$c" != 000 ] && [ "$c" != 502 ] && [ "$c" != 503 ] && [ "$c" != 504 ]; then
+        echo "nginx up :8090 example.com HTTP $c"
+      else
+        echo "nginx down :8090 example.com HTTP $c"
+      fi ;;
+    tunnel)
+      if is_twin; then echo "tunnel down disabled in twin"; return; fi
+      if ! systemctl is-active -q cloudflared 2>/dev/null; then echo "tunnel down not running"; return; fi
+      local r n
+      r=$(curl -s -m 3 http://127.0.0.1:20241/ready 2>/dev/null || true)
+      n=$(printf '%s' "$r" | grep -o '"readyConnections":[0-9]*' | cut -d: -f2 || true)
+      [ "${n:-0}" -gt 0 ] 2>/dev/null && echo "tunnel up ${n} edge connections" || echo "tunnel down process up, 0 edge connections" ;;
+    ma)
+      if ! systemctl cat music-assistant.service >/dev/null 2>&1; then
+        echo "ma skip :8095 music-assistant not installed (opt-in via install.sh --with-ma)"
+        return 0
+      fi
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8095/ 2>/dev/null || true)
+      c=${c:-000}
+      if systemctl is-active -q music-assistant 2>/dev/null && [ "$c" != 000 ]; then
+        echo "ma up :8095 HTTP $c"
+      else
+        echo "ma down :8095 HTTP $c"
+      fi ;;
+    panel)
+      c=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://127.0.0.1:8099/api/ping 2>/dev/null || true)
+      c=${c:-000}
+      [ "$c" = 200 ] && echo "panel up :8099" || echo "panel down :8099 HTTP $c" ;;
+    *)
+      echo "unknown service: $s" >&2; return 2 ;;
+  esac
+}
+
+is_up() { check "$1" | grep -q "^$1 up"; }
+
+# Ordered service sets. `all` never includes ma or panel.
+all_start_list() {
+  if is_twin; then
+    echo "db aiostreams meta cw nginx"
+  else
+    echo "db aiostreams meta cw nginx tunnel"
+  fi
+}
+all_stop_list() {
+  if is_twin; then
+    echo "nginx cw meta aiostreams db"
+  else
+    echo "tunnel nginx cw meta aiostreams db"
+  fi
+}
+status_list() { echo "db aiostreams meta cw hermes koi nginx tunnel ma panel"; }
+
+do_start() {
+  local s=$1
+  case $s in
+    db) systemctl start postgresql@18-main redis-server ;;
+    aiostreams) systemctl start aiostreams.service ;;
+    meta) systemctl start aiometadata.service ;;
+    cw) systemctl start crosswatch.service ;;
+    nginx|hermes|koi) systemctl start nginx.service ;;
+    tunnel)
+      if is_twin; then echo "tunnel: refused in twin (no tunnel here)" >&2; return 1; fi
+      systemctl start cloudflared.service ;;
+    ma) systemctl start music-assistant.service ;;
+    panel) systemctl start op7p-panel.service ;;
+    *) echo "unknown service: $s" >&2; return 2 ;;
+  esac
+}
+
+do_stop() {
+  local s=$1
+  case $s in
+    db) systemctl stop postgresql@18-main redis-server ;;
+    aiostreams) systemctl stop aiostreams.service ;;
+    meta) systemctl stop aiometadata.service ;;
+    cw) systemctl stop crosswatch.service ;;
+    nginx|hermes|koi) systemctl stop nginx.service ;;
+    tunnel)
+      if is_twin; then echo "tunnel: refused in twin (no tunnel here)" >&2; return 1; fi
+      systemctl stop cloudflared.service ;;
+    ma) systemctl stop music-assistant.service ;;
+    panel) systemctl stop op7p-panel.service ;;
+    *) echo "unknown service: $s" >&2; return 2 ;;
+  esac
+}
+
+do_restart() {
+  local s=$1
+  case $s in
+    db) systemctl restart postgresql@18-main redis-server ;;
+    aiostreams) systemctl restart aiostreams.service ;;
+    meta) systemctl restart aiometadata.service ;;
+    cw) systemctl restart crosswatch.service ;;
+    nginx|hermes|koi) systemctl restart nginx.service ;;
+    tunnel)
+      if is_twin; then echo "tunnel: refused in twin (no tunnel here)" >&2; return 1; fi
+      systemctl restart cloudflared.service ;;
+    ma) systemctl restart music-assistant.service ;;
+    panel) systemctl restart op7p-panel.service ;;
+    *) echo "unknown service: $s" >&2; return 2 ;;
+  esac
+}
+
+run_via_runner() {
+  local name="$1" label="$2"
+  shift 2
+  if [ -z "${OP7P_IN_RUNNER:-}" ] && [ -x /opt/op7p/panel/runner.sh ]; then
+    local rc=0
+    /opt/op7p/panel/runner.sh "$name" "$label" "$@" || rc=$?
+    cat "${PANEL_STATE_DIR:-/var/lib/op7p/panel}/action.log" 2>/dev/null || true
+    return "$rc"
+  fi
+  "$@"
+}
+
+cmd_update() {
+  if [ -x /usr/local/sbin/op7p-snapshot ]; then
+    echo "== snapshot =="
+    /usr/local/sbin/op7p-snapshot pre-update
+  fi
+  echo "== containers (podman auto-update) =="
+  podman auto-update
+  echo "== health =="
+  # shellcheck disable=SC2086
+  for s in $(status_list); do check "$s"; done
+}
+
+cmd_daily_update() {
+  local rc=0
+  if [ -x /usr/local/sbin/op7p-snapshot ]; then
+    echo "== snapshot =="
+    /usr/local/sbin/op7p-snapshot pre-update || rc=1
+  fi
+  echo "== containers (podman auto-update) =="
+  podman auto-update || rc=1
+  if ! is_twin && command -v unattended-upgrade >/dev/null 2>&1; then
+    echo "== system security + cloudflared + tailscale =="
+    apt-get update -qq || rc=1
+    unattended-upgrade -v || rc=1
+  fi
+  echo "== health =="
+  cmd_doctor || rc=1
+  return "$rc"
+}
+
+cmd_update_cloudflared() {
+  if is_twin; then
+    echo "update-cloudflared: refused in twin (cloudflared is masked here)" >&2
+    exit 1
+  fi
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade cloudflared
+  systemctl restart cloudflared
+}
+
+cmd_doctor() {
+  local rc=0 s
+  for s in db aiostreams meta cw hermes koi nginx tunnel ma panel; do
+    check "$s" || rc=1
+  done
+  # Core services gate the exit code (tunnel only counts off-twin).
+  local core="db aiostreams meta cw hermes koi nginx"
+  if ! is_twin; then core="$core tunnel"; fi
+  # shellcheck disable=SC2086
+  for s in $core; do
+    is_up "$s" || rc=1
+  done
+  # Disk free >= 15%.
+  local avail size pct
+  read -r avail size < <(df --output=avail,size -B1 / | tail -n +2)
+  pct=0
+  if [ "${size:-0}" -gt 0 ] 2>/dev/null; then
+    pct=$((avail * 100 / size))
+  fi
+  if [ "$pct" -ge 15 ]; then
+    echo "disk ok free=${pct}% on /"
+  else
+    echo "disk low free=${pct}% on / (need >=15%)"
+    rc=1
+  fi
+  # Failed systemd units.
+  local failed
+  failed=$(systemctl --failed --no-legend --no-pager 2>/dev/null || true)
+  if [ -z "$failed" ]; then
+    echo "failed-units ok none"
+  else
+    echo "failed-units:"
+    echo "$failed"
+    rc=1
+  fi
+  return $rc
+}
+
+cmd_rollback() {
+  # Never auto-update with the rollback flag here: it pulls new :nightly/:latest images.
+  # Only restart op7p units that systemd reports as failed; image/snapshot rollback is manual (see below).
+  local failed units
+  failed=$(systemctl --failed --plain --no-legend 2>/dev/null | grep -E 'aiostreams|aiometadata|crosswatch|music-assistant|nginx|postgresql@18-main|redis-server|op7p-panel' || true)
+  if [ -n "$failed" ]; then
+    echo "== restarting failed op7p units =="
+    echo "$failed"
+    units=$(printf '%s\n' "$failed" | awk '{print $1}')
+    # shellcheck disable=SC2086
+    systemctl restart $units || true
+  else
+    echo "no failed op7p units"
+  fi
+  cat <<'EOF'
+To roll back a container image WITHOUT pulling new images:
+  podman images --digests | grep -E 'aiostreams|aiometadata|crosswatch|music-assistant'
+  podman tag <local-image>@<old-digest> <name>:<tag>   # use only a locally cached digest
+  # Pin it in the quadlet, e.g. Image=<registry>/<name>@sha256:<old-digest>, then:
+  systemctl daemon-reload
+  systemctl restart <unit>   # e.g. aiostreams.service
+  # Do NOT run podman auto-update with its rollback flag or podman pull: they fetch new :nightly/:latest.
+To roll back a btrfs snapshot WITHOUT pulling new images:
+  snapper list -t single               # or: btrfs subvolume list /
+  snapper rollback <snapshot-number>   # or mount the snapshot and rsync it back; no pulls involved
+EOF
+  cmd_doctor
+}
+
+cmd_backup() {
+  if [ -f /etc/op7p/restic.env ]; then
+    # shellcheck disable=SC1091
+    set -a; . /etc/op7p/restic.env; set +a
+  fi
+  if [ -z "${RESTIC_REPOSITORY:-}" ]; then
+    cat >&2 <<'EOF'
+backup not configured: set RESTIC_REPOSITORY (and a password) first.
+Example:
+  sudo install -Dm600 /dev/stdin /etc/op7p/restic.env <<'ENV'
+  RESTIC_REPOSITORY=/var/backups/op7p/restic
+  RESTIC_PASSWORD_FILE=/etc/op7p/restic-password
+  ENV
+  sudo sh -c 'openssl rand -base64 32 > /etc/op7p/restic-password; chmod 600 /etc/op7p/restic-password'
+  sudo restic init
+Then run 'op7p backup' again.
+EOF
+    return 1
+  fi
+  # Consistent DB copies into a root-only staging dir (included via /var/lib/op7p below).
+  local stage=/var/lib/op7p/backup-stage
+  rm -rf "$stage"
+  ( umask 077; mkdir -p "$stage" )
+  chmod 700 "$stage"
+  trap 'rm -rf /var/lib/op7p/backup-stage' EXIT
+  # Postgres: consistent custom-format dump of aiometadata as the postgres user.
+  if systemctl is-active -q 'postgresql@18-main' 2>/dev/null; then
+    su postgres -s /bin/sh -c "pg_dump -Fc aiometadata" > "$stage/aiometadata.pgdump"
+  else
+    echo "backup: postgresql@18-main not running, skipping pg_dump -Fc aiometadata" >&2
+  fi
+  # SQLite: consistent copies via the sqlite3 backup API (safe under WAL writers).
+  python3 - "$stage" <<'PY'
+import os, sqlite3, sys
+stage = sys.argv[1]
+pairs = [("/var/lib/op7p/aiostreams/db.sqlite", "aiostreams-db.sqlite"),
+         ("/var/lib/op7p/aiometadata/db.sqlite", "aiometadata-db.sqlite"),
+         ("/var/lib/op7p/aiometadata/metacache.sqlite", "aiometadata-metacache.sqlite")]
+for src, name in pairs:
+    dst = os.path.join(stage, name)
+    try:
+        s = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
+        d = sqlite3.connect(dst)
+        s.backup(d)
+        s.close(); d.close()
+    except Exception as e:
+        print(f"backup: sqlite3 backup skip {src}: {e}", file=sys.stderr)
+PY
+  chmod 600 "$stage"/* 2>/dev/null || true
+  local backup_paths=(/var/lib/op7p /etc/op7p)
+  for d in /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/snippets; do
+    [ -d "$d" ] && backup_paths+=("$d")
+  done
+  restic backup \
+    --exclude '/var/lib/op7p/aiostreams/*.sqlite*' \
+    --exclude '/var/lib/op7p/aiostreams/cache' \
+    --exclude '/var/lib/op7p/aiometadata/*.sqlite*' \
+    --exclude '/var/lib/op7p/aiometadata/poster-cache' \
+    --exclude '/var/lib/op7p/crosswatch/cache' \
+    --exclude '/var/lib/op7p/crosswatch/.cw_cache' \
+    --exclude '/var/lib/op7p/music-assistant/.cache' \
+    "${backup_paths[@]}"
+  restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --prune
+  rm -rf "$stage"
+  trap - EXIT
+}
+
+cmd_restore_test() {
+  if [ -f /etc/op7p/restic.env ]; then
+    # shellcheck disable=SC1091
+    set -a; . /etc/op7p/restic.env; set +a
+  fi
+  if [ -z "${RESTIC_REPOSITORY:-}" ]; then
+    echo "restore-test: RESTIC_REPOSITORY not set" >&2
+    return 1
+  fi
+  local tmp
+  tmp=$(mktemp -d /var/tmp/op7p-restore-test.XXXXXX)
+  trap 'rm -rf "$tmp"' RETURN
+  echo "== restic check =="
+  restic check
+  echo "== restic restore latest =="
+  restic restore latest --target "$tmp" >/dev/null
+  echo "== verify postgres dump =="
+  pg_restore --list "$tmp/var/lib/op7p/backup-stage/aiometadata.pgdump" >/dev/null
+  echo "pg_restore --list ok"
+  echo "== verify sqlite backups =="
+  local db res
+  for db in "$tmp/var/lib/op7p/backup-stage/aiostreams-db.sqlite" "$tmp/var/lib/op7p/backup-stage/aiometadata-db.sqlite"; do
+    if [ -f "$db" ]; then
+      res=$(sqlite3 "$db" "PRAGMA integrity_check;")
+      [ "$res" = "ok" ] || { echo "sqlite integrity failed: $db -> $res" >&2; return 1; }
+      echo "sqlite ok: $(basename "$db")"
+    fi
+  done
+  echo "== verify config files =="
+  for f in "$tmp/etc/op7p/env.aiostreams" "$tmp/etc/op7p/env.aiometadata"; do
+    [ -f "$f" ] || { echo "missing restored file: $f" >&2; return 1; }
+  done
+  echo "restore-test: ALL CHECKS PASSED"
+}
+
+usage() {
+  echo "usage: op7p <db|aiostreams|meta|cw|hermes|koi|nginx|tunnel|ma|panel|all> <start|stop|restart|status>" >&2
+  echo "       op7p update | update-cloudflared | daily-update | doctor | rollback | backup | restore-test" >&2
+}
+
+if [ "$#" -lt 1 ]; then usage; exit 2; fi
+
+case "$1" in
+  update)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    run_via_runner update-stack "Update stack" /usr/local/bin/op7p _update ;;
+  _update)
+    cmd_update ;;
+  update-cloudflared)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    run_via_runner update-cloudflared "Update cloudflared" /usr/local/bin/op7p _update-cloudflared ;;
+  _update-cloudflared)
+    cmd_update_cloudflared ;;
+  daily-update)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    run_via_runner daily-update "Daily auto-update" /usr/local/bin/op7p _daily-update ;;
+  _daily-update)
+    cmd_daily_update ;;
+  doctor)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    cmd_doctor ;;
+  rollback)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    cmd_rollback ;;
+  backup)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    cmd_backup ;;
+  restore-test)
+    if [ "$#" -ne 1 ]; then usage; exit 2; fi
+    cmd_restore_test ;;
+  all)
+    if [ "$#" -ne 2 ]; then usage; exit 2; fi
+    case "$2" in
+      status)
+        # shellcheck disable=SC2086
+        for s in $(status_list); do check "$s"; done ;;
+      start)
+        rc=0
+        # shellcheck disable=SC2086
+        for s in $(all_start_list); do echo "== start $s"; do_start "$s" || rc=1; done
+        exit $rc ;;
+      stop)
+        rc=0
+        # shellcheck disable=SC2086
+        for s in $(all_stop_list); do echo "== stop $s"; do_stop "$s" || rc=1; done
+        exit $rc ;;
+      restart)
+        # NEVER restarts panel.
+        rc=0
+        # shellcheck disable=SC2086
+        for s in $(all_stop_list); do echo "== stop $s"; do_stop "$s" || rc=1; done
+        # shellcheck disable=SC2086
+        for s in $(all_start_list); do echo "== start $s"; do_start "$s" || rc=1; done
+        exit $rc ;;
+      *) usage; exit 2 ;;
+    esac ;;
+  db|aiostreams|meta|cw|hermes|koi|nginx|tunnel|ma|panel)
+    if [ "$#" -ne 2 ]; then usage; exit 2; fi
+    case "$2" in
+      status) check "$1" ;;
+      start) do_start "$1" ;;
+      stop) do_stop "$1" ;;
+      restart) do_restart "$1" ;;
+      *) usage; exit 2 ;;
+    esac ;;
+  *) usage; exit 2 ;;
+esac

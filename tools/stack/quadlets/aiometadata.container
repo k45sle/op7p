@@ -1,0 +1,35 @@
+[Unit]
+Description=AIOMetadata addon
+After=network-online.target postgresql@18-main.service redis-server.service
+Wants=network-online.target postgresql@18-main.service redis-server.service
+
+[Container]
+# NOTE: Pin Image to immutable digest before M7 production (e.g. Image=ghcr.io/cedya77/aiometadata:latest@sha256:<digest>); keep AutoUpdate=registry until then.
+Image=ghcr.io/cedya77/aiometadata:latest
+ContainerName=aiometadata
+AutoUpdate=registry
+Network=host
+Environment=PORT=3232
+EnvironmentFile=/etc/op7p/env.aiometadata
+Volume=/var/lib/op7p/aiometadata:/app/addon/data:rw
+Tmpfs=/tmp:size=128m,mode=1777
+Notify=healthy
+# Standard node image has node on PATH (verified 2026-12-05); re-check when pinning digest in M7.
+HealthCmd=["node", "-e", "fetch('http://127.0.0.1:3232/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+MemoryMax=1280M
+MemoryHigh=1G
+CPUWeight=150
+OOMScoreAdjust=-100
+
+[Install]
+WantedBy=multi-user.target
