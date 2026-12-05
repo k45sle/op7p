@@ -114,4 +114,10 @@ and Power to reach fastboot.
 
 MIT license, except the 15 kernel patches and the board DTS in `tools/build/kernel/`, which are
 `GPL-2.0-only` to match upstream Linux. See `LICENSE` and `tools/build/kernel/LICENSE-NOTE.md`.
+
+Prebuilt kernel, DTB and U-Boot images, with a `SHA256SUMS` file, are on the
+[Releases page](https://github.com/k45sle/op7p/releases).
+
 If this saves you a weekend, you can sponsor the work at <https://github.com/sponsors/k45sle>.
+If you want paid help porting another phone or SBC to mainline Linux, or standing up a Btrfs and
+Podman appliance, open a discussion or an issue and we can talk.

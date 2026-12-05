@@ -1,0 +1,105 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (for example v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: |
+          set -eu
+          rc=0
+          while IFS= read -r f; do
+            bash -n "$f" || rc=1
+          done < <(git ls-files '*.sh')
+          # Scripts without a .sh suffix but with a shell shebang.
+          while IFS= read -r f; do
+            head -n 1 "$f" | grep -Eq '^#!.*(/bash|/sh)' || continue
+            case "$f" in *.py) continue ;; esac
+            bash -n "$f" || rc=1
+          done < <(git ls-files)
+          exit "$rc"
+
+      - name: Python syntax
+        run: python3 -m py_compile tools/stack/panel/server.py panel/panel/server.py tools/kcheck
+
+      - name: Workflow files parse as YAML
+        run: |
+          set -eu
+          for f in .github/workflows/*.yml; do
+            python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$f" \
+              || ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$f"
+          done
+
+      - name: kcheck smoke test
+        run: |
+          set -eu
+          out=$(python3 tools/kcheck 2>&1 || true)
+          printf '%s\n' "$out" | grep -q 'kcheck config'
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Package the source bundle
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          test -n "$(git rev-parse "$TAG^{commit}")"
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="op7p-$TAG/" \
+            -o "dist/op7p-$TAG.tar.gz" "$TAG"
+          (cd dist && sha256sum "op7p-$TAG.tar.gz" > SHA256SUMS.source)
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Merge checksums and sign them keyless
+        run: |
+          set -euo pipefail
+          mkdir -p existing
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release download "$TAG" --pattern SHA256SUMS --dir existing >/dev/null 2>&1 || true
+          fi
+          if [ -f existing/SHA256SUMS ]; then
+            cat existing/SHA256SUMS dist/SHA256SUMS.source \
+              | awk 'NF == 2 && !seen[$2]++' > SHA256SUMS
+          else
+            cp dist/SHA256SUMS.source SHA256SUMS
+          fi
+          (cd dist && grep "  op7p-$TAG.tar.gz$" ../SHA256SUMS | sha256sum -c -)
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.bundle SHA256SUMS
+
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/op7p-$TAG.tar.gz" SHA256SUMS \
+              dist/SHA256SUMS.bundle --clobber
+          else
+            gh release create "$TAG" "dist/op7p-$TAG.tar.gz" SHA256SUMS \
+              dist/SHA256SUMS.bundle --title "$TAG" --generate-notes
+          fi
+          gh release view "$TAG" --json url --jq .url
