@@ -30,7 +30,7 @@ jobs:
           done < <(git ls-files '*.sh')
           # Scripts without a .sh suffix but with a shell shebang.
           while IFS= read -r f; do
-            head -n 1 "$f" | grep -Eq '^#!.*(/bash|/sh)' || continue
+            head -n 1 "$f" | grep -Eq '^#!.*(bash|/sh| sh)' || continue
             case "$f" in *.py) continue ;; esac
             bash -n "$f" || rc=1
           done < <(git ls-files)
